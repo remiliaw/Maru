@@ -1,0 +1,64 @@
+import { Button, LineEdit, ListView } from "std-widgets.slint";
+import { Caption, Rule, Selectable } from "shared.slint";
+import { MailRow } from "types.slint";
+
+export component MailList inherits Rectangle {
+    in property <[MailRow]> messages;
+    in property <string> selected;
+    in property <string> folder;
+    in property <bool> interactive;
+    in property <bool> configured;
+    in property <bool> more;
+    in property <bool> back;
+    property <bool> unread;
+    callback search(string, bool);
+    callback open(string);
+    callback page(int);
+    public function focus-search() { search-box.focus(); }
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        Text { text: root.folder == "" ? "邮件" : root.folder; font-size: 25px; font-weight: 650; height: 44px; overflow: elide; }
+        search-box := LineEdit {
+            enabled: root.interactive && root.configured; placeholder-text: "搜索当前文件夹";
+            edited(query) => { root.search(query, root.unread); }
+        }
+        HorizontalLayout {
+            alignment: start; spacing: 6px;
+            Button { text: "全部"; checkable: true; checked: !root.unread; enabled: root.interactive && root.configured; clicked => { root.unread = false; root.search(search-box.text, false); } }
+            Button { text: "未读"; checkable: true; checked: root.unread; enabled: root.interactive && root.configured; clicked => { root.unread = true; root.search(search-box.text, true); } }
+        }
+        Rule { height: 1px; }
+        if root.messages.length == 0: Caption {
+            height: 38px;
+            text: root.configured ? "此视图暂无邮件" : "添加邮箱后在这里查看邮件";
+        }
+        ListView {
+            enabled: root.interactive;
+            for item in root.messages: Selectable {
+                height: 79px;
+                selected: root.selected == item.id;
+                label: item.sender + "，" + item.subject;
+                activated => { if root.interactive { root.open(item.id); } }
+                if item.unread: Rectangle {
+                    x: 11px; y: 17px; width: 7px; height: 7px;
+                    border-radius: 3.5px; background: #2899f4;
+                }
+                VerticalLayout {
+                    padding-left: 25px; padding-right: 7px; padding-top: 8px; padding-bottom: 8px; spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: item.sender; font-weight: item.unread ? 700 : 450; overflow: elide; horizontal-stretch: 1; }
+                        Caption { text: item.date; horizontal-alignment: right; }
+                    }
+                    Text { text: item.subject; font-weight: item.unread ? 650 : 500; overflow: elide; }
+                    Caption { text: item.snippet; }
+                }
+            }
+        }
+        if root.more || root.back: HorizontalLayout {
+            spacing: 6px;
+            Button { text: "上一页"; enabled: root.interactive && root.back; clicked => { root.page(-1); } }
+            Button { text: "下一页"; enabled: root.interactive && root.more; clicked => { root.page(1); } }
+        }
+    }
+}

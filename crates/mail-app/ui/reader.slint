@@ -1,0 +1,70 @@
+import { Button, TextEdit, Palette, ListView } from "std-widgets.slint";
+import { Caption, Rule, Selectable } from "shared.slint";
+import { AttachmentRow, Reading } from "types.slint";
+
+export component Reader inherits Rectangle {
+    in property <Reading> mail;
+    in property <[AttachmentRow]> attachments;
+    in property <bool> configured;
+    in property <bool> interactive;
+    in property <bool> loading;
+    in property <bool> unread;
+    in property <bool> mutating;
+    in property <bool> file-busy;
+    in property <string> error;
+    callback setup;
+    callback reply;
+    callback set-read;
+    callback delete;
+    callback browser;
+    callback save-file(string);
+    if root.mail.id == "": VerticalLayout {
+        alignment: center; spacing: 12px; padding: 34px;
+        Text {
+            text: root.configured ? "选择一封邮件" : "欢迎使用 Maru";
+            font-size: 30px; font-weight: 650; horizontal-alignment: center;
+        }
+        Caption {
+            text: root.configured ? "邮件正文和附件将在这里显示。" : "添加邮箱账号，开始收发邮件。";
+            horizontal-alignment: center;
+        }
+        if !root.configured: HorizontalLayout {
+            alignment: center;
+            Button { text: "添加邮箱账号"; width: 172px; primary: true; enabled: root.interactive; clicked => { root.setup(); } }
+        }
+    }
+    if root.mail.id != "": VerticalLayout {
+        padding: 23px; spacing: 9px;
+        Text { text: root.mail.subject; font-size: 27px; font-weight: 650; wrap: word-wrap; max-height: 76px; overflow: elide; }
+        Text { text: root.mail.sender; overflow: elide; font-weight: 650; }
+        Caption { text: root.mail.recipients == "" ? root.mail.date : "收件人 " + root.mail.recipients + "  ·  " + root.mail.date; }
+        HorizontalLayout {
+            spacing: 6px; alignment: start;
+            Button { text: "回复"; enabled: root.interactive && root.mail.replyable && !root.loading; clicked => { root.reply(); } }
+            Button { text: root.unread ? "标为已读" : "标为未读"; enabled: root.interactive && !root.mutating; clicked => { root.set-read(); } }
+            Button { text: "删除"; enabled: root.interactive && !root.mutating; clicked => { root.delete(); } }
+            if root.mail.rich: Button { text: "在浏览器查看原版"; enabled: root.interactive; clicked => { root.browser(); } }
+        }
+        Rule { height: 1px; }
+        if root.loading || root.error != "": Caption {
+            text: root.loading ? "正在加载正文…" : root.error;
+            height: 28px; wrap: word-wrap;
+        }
+        TextEdit { text: root.mail.text; read-only: true; enabled: root.interactive; wrap: word-wrap; vertical-stretch: 1; }
+        if root.attachments.length > 0: Caption { text: "附件（" + root.attachments.length + "）"; }
+        if root.attachments.length > 0: ListView {
+            height: min(root.attachments.length * 29px, 88px);
+            for attachment in root.attachments: Selectable {
+                height: 33px;
+                label: "保存附件 " + attachment.name;
+                activated => { if root.interactive && !root.file-busy { root.save-file(attachment.id); } }
+                HorizontalLayout {
+                    spacing: 8px; padding-left: 8px; padding-right: 8px;
+                    Text { text: attachment.name; overflow: elide; horizontal-stretch: 1; }
+                    Caption { text: attachment.detail; }
+                    Caption { text: "保存"; }
+                }
+            }
+        }
+    }
+}

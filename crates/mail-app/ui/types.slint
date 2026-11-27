@@ -1,0 +1,6 @@
+export struct MailRow { id: string, sender: string, subject: string, snippet: string, date: string, unread: bool }
+export struct FolderRow { id: string, name: string, unread: string }
+export struct AttachmentRow { id: string, name: string, detail: string }
+export struct AccountForm { email: string, imap-host: string, imap-port: string, imap-starttls: bool, smtp-host: string, smtp-port: string, smtp-starttls: bool }
+export struct DraftForm { to: string, cc: string, subject: string, body: string, reply-id: string }
+export struct Reading { id: string, subject: string, sender: string, recipients: string, date: string, text: string, rich: bool, replyable: bool }

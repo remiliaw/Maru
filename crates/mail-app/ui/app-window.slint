@@ -1,0 +1,138 @@
+import { Palette } from "std-widgets.slint";
+import { Rule } from "shared.slint";
+import { Navigation } from "navigation.slint";
+import { MailList } from "mail-list.slint";
+import { Reader } from "reader.slint";
+import { AccountDialog, ComposeDialog, DeleteDialog } from "dialogs.slint";
+import { AccountForm, DraftForm, FolderRow, MailRow, AttachmentRow, Reading } from "types.slint";
+export { AccountForm, DraftForm, FolderRow, MailRow, AttachmentRow, Reading }
+
+export component AppWindow inherits Window {
+    title: "Maru 邮箱";
+    preferred-width: 1160px; preferred-height: 700px;
+    min-width: 970px; min-height: 545px;
+    background: Palette.background;
+    default-font-size: 14px;
+
+    in property <[FolderRow]> folders;
+    in property <[MailRow]> messages;
+    in property <[AttachmentRow]> attachments;
+    in property <string> account;
+    in property <string> folder-id;
+    in property <string> folder-name;
+    in property <bool> more;
+    in property <bool> back;
+    in property <string> status: "正在打开邮箱…";
+    in property <bool> syncing;
+    in property <Reading> reading;
+    in property <bool> unread;
+    in property <bool> loading;
+    in property <bool> mutating;
+    in property <string> read-error;
+    in property <bool> delete-permanent: true;
+
+    in-out property <int> modal;
+    in property <AccountForm> account-form;
+    in-out property <bool> account-busy;
+    in-out property <bool> account-valid;
+    in-out property <string> account-notice;
+    in property <DraftForm> draft;
+    in-out property <bool> sending;
+    in-out property <string> send-notice;
+    in property <[AttachmentRow]> draft-attachments;
+    in property <string> attachment-total;
+    in property <bool> file-busy;
+
+    callback choose-folder(string);
+    callback filter-mail(string, bool);
+    callback mail-page(int);
+    callback select-mail(string);
+    callback sync-mail;
+    callback compose;
+    callback reply-mail(string);
+    callback mark-mail(string, bool);
+    callback delete-mail(string);
+    callback show-html(string);
+    callback verify-account(AccountForm, string);
+    callback save-account(AccountForm, string);
+    callback draft-changed(DraftForm);
+    callback send-mail(DraftForm);
+    callback save-attachment(string, string);
+    callback choose-attachments;
+    callback remove-attachment(int);
+    in property <bool> command-scope: root.modal == 0 && root.account != "" && !root.file-busy;
+
+    function show-account() {
+        root.account-notice = "";
+        root.account-valid = false;
+        root.modal = 1;
+    }
+
+    forward-focus: shortcuts;
+    init => { shortcuts.focus(); }
+    changed modal => { if root.modal == 0 { shortcuts.focus(); } }
+    shortcuts := FocusScope {
+        KeyBinding { keys: @keys(Control + N); enabled: root.command-scope; activated => { root.compose(); } }
+        KeyBinding {
+            keys: @keys(Control + R); enabled: root.command-scope && root.reading.replyable && !root.loading;
+            activated => { root.reply-mail(root.reading.id); }
+        }
+        KeyBinding { keys: @keys(Control + F); enabled: root.command-scope; activated => { list.focus-search(); } }
+        KeyBinding { keys: @keys(F5); enabled: root.command-scope; activated => { root.sync-mail(); } }
+    HorizontalLayout {
+        spacing: 0px;
+        Navigation {
+            width: 200px; folders: root.folders; account: root.account;
+            selected: root.folder-id; status: root.status; syncing: root.syncing;
+            interactive: root.modal == 0;
+            choose(id) => { root.choose-folder(id); }
+            compose => { root.compose(); }
+            settings => { root.show-account(); }
+            sync => { root.sync-mail(); }
+        }
+        Rule { width: 1px; }
+        list := MailList {
+            width: 320px; messages: root.messages; selected: root.reading.id;
+            folder: root.folder-name; interactive: root.modal == 0; configured: root.account != ""; more: root.more; back: root.back;
+            search(query, unread) => { root.filter-mail(query, unread); }
+            open(id) => { root.select-mail(id); }
+            page(direction) => { root.mail-page(direction); }
+        }
+        Rule { width: 1px; }
+        Reader {
+            horizontal-stretch: 1;
+            mail: root.reading; attachments: root.attachments; configured: root.account != ""; interactive: root.modal == 0;
+            loading: root.loading; unread: root.unread; error: root.read-error; mutating: root.mutating;
+            file-busy: root.file-busy;
+            setup => { root.show-account(); }
+            reply => { root.reply-mail(root.reading.id); }
+            set-read => { root.mark-mail(root.reading.id, root.unread); }
+            delete => { root.modal = 3; }
+            browser => { root.show-html(root.reading.id); }
+            save-file(part) => { root.save-attachment(root.reading.id, part); }
+        }
+    }
+    }
+
+    if root.modal == 1: AccountDialog {
+        form: root.account-form; busy: root.account-busy; valid: root.account-valid; notice: root.account-notice;
+        cancel => { root.modal = 0; }
+        edited => { root.account-valid = false; root.account-notice = ""; }
+        verify(form, secret) => { root.account-busy = true; root.verify-account(form, secret); }
+        save(form, secret) => { root.account-busy = true; root.save-account(form, secret); }
+    }
+    if root.modal == 2: ComposeDialog {
+        draft: root.draft; busy: root.sending; notice: root.send-notice;
+        attachments: root.draft-attachments; attachment-total: root.attachment-total; file-busy: root.file-busy;
+        cancel(value) => { root.draft-changed(value); root.modal = 0; }
+        change(value) => { root.draft-changed(value); }
+        send(value) => { root.sending = true; root.send-mail(value); }
+        add-files => { root.choose-attachments(); }
+        remove-file(index) => { root.remove-attachment(index); }
+    }
+    if root.modal == 3: DeleteDialog {
+        permanent: root.delete-permanent;
+        cancel => { root.modal = 0; }
+        confirm => { root.modal = 0; root.delete-mail(root.reading.id); }
+    }
+}

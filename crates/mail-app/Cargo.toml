@@ -1,0 +1,21 @@
+[package]
+name = "mail-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+mail-core = { path = "../mail-core" }
+rfd = "=0.18.0"
+serde.workspace = true
+serde_json = "=1.0.154"
+slint.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

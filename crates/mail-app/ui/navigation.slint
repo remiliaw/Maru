@@ -1,0 +1,64 @@
+import { Button, ListView, Palette, ComboBox } from "std-widgets.slint";
+import { Caption, Rule, Selectable } from "shared.slint";
+import { FolderRow } from "types.slint";
+
+export component Navigation inherits Rectangle {
+    in property <[FolderRow]> folders;
+    in property <string> account;
+    in property <string> selected;
+    in property <string> status;
+    in property <bool> syncing;
+    in property <bool> interactive: true;
+    callback choose(string);
+    callback compose;
+    callback settings;
+    callback sync;
+    background: Palette.alternate-background;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            height: 46px;
+            spacing: 11px;
+            alignment: start;
+            Rectangle {
+                width: 32px; height: 32px; border-radius: 8px;
+                background: Palette.accent-background;
+                Text { text: "M"; color: Palette.accent-foreground; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Text { text: "Maru"; font-size: 22px; font-weight: 650; }
+        }
+        Button { text: "＋  写邮件"; primary: true; enabled: root.interactive && root.account != ""; clicked => { root.compose(); } }
+        Rectangle { height: 6px; }
+        Caption { text: root.account == "" ? "尚未配置账号" : root.account; }
+        Rule { height: 1px; }
+        ListView {
+            enabled: root.interactive;
+            for folder in root.folders: Selectable {
+                height: 35px;
+                selected: root.selected == folder.id;
+                label: folder.name;
+                activated => { if root.interactive { root.choose(folder.id); } }
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 8px; spacing: 5px;
+                    Text { text: folder.name; overflow: elide; }
+                    if folder.unread != "": Rectangle {
+                        width: 30px; height: 20px; border-radius: 10px;
+                        background: Palette.accent-background.with-alpha(0.16);
+                        Text { text: folder.unread; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+        Rule { height: 1px; }
+        Caption { text: root.status; height: 36px; wrap: word-wrap; }
+        Button { text: root.syncing ? "同步中…" : "同步"; enabled: root.interactive && !root.syncing && root.account != ""; clicked => { root.sync(); } }
+        Button { text: "账号设置"; enabled: root.interactive; clicked => { root.settings(); } }
+        ComboBox {
+            enabled: root.interactive;
+            model: ["跟随系统", "浅色主题", "深色主题"];
+            current-index: 0;
+            selected => { Palette.color-scheme = self.current-index == 1 ? ColorScheme.light : self.current-index == 2 ? ColorScheme.dark : ColorScheme.unknown; }
+        }
+    }
+}

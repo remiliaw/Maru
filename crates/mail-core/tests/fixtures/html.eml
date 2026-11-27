@@ -1,0 +1,24 @@
+From: sender@example.com
+To: recipient@example.com
+Subject: HTML only
+MIME-Version: 1.0
+Content-Type: text/html; charset=UTF-8
+
+<!doctype html><html><head>
+<style>p {background:url(https://tracking.invalid/style)}</style>
+<meta http-equiv="refresh" content="0;url=https://tracking.invalid/refresh">
+</head><body>
+<h1>Overview &amp; notes</h1>
+<h3>Details</h3>
+<p>First paragraph<br>Second line</p>
+<blockquote><p>Quoted reply</p></blockquote>
+<p><a href="https://example.com/doc">Document</a>
+<a href="javascript:noop()">Bad URL</a><a href="file:///local">Local</a></p>
+<div hidden>hidden marker</div>
+<div style="display: none !important">preheader marker</div>
+<span aria-hidden="true">tracking marker</span>
+<script>script marker</script><iframe src="https://tracking.invalid/frame"></iframe>
+<img src="https://tracking.invalid/pixel" width="1" height="1">
+<img src="https://example.com/photo" srcset="https://tracking.invalid/srcset 2x" onerror="marker()" alt="Photo">
+<form action="https://tracking.invalid/submit"><input name="value"></form>
+</body></html>

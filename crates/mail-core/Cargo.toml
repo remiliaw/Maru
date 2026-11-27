@@ -1,0 +1,48 @@
+[package]
+name = "mail-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mail-services"]
+mail-protocols = [
+    "dep:async-imap", "dep:base64", "dep:keyring",
+    "dep:lettre", "dep:log", "dep:mail-parser", "dep:tokio", "dep:tokio-native-tls",
+]
+mail-services = [
+    "mail-protocols", "dep:ammonia", "dep:html5ever", "dep:markup5ever_rcdom",
+    "dep:open", "dep:rusqlite", "dep:tempfile",
+]
+
+[dependencies]
+ammonia = { workspace = true, optional = true }
+async-imap = { workspace = true, optional = true }
+base64 = { version = "=0.23.1", optional = true }
+chrono.workspace = true
+html5ever = { version = "=0.40.1", optional = true }
+lettre = { workspace = true, optional = true }
+# async-imap logs raw LOGIN and AUTHENTICATE commands at trace level.
+log = { version = "=0.4.35", features = ["max_level_debug"], optional = true }
+mail-parser = { workspace = true, optional = true }
+markup5ever_rcdom = { version = "=0.40.1", optional = true }
+open = { workspace = true, optional = true }
+rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
+serde.workspace = true
+thiserror.workspace = true
+tempfile = { version = "=3.27.0", optional = true }
+tokio = { workspace = true, features = ["net", "time"], optional = true }
+tokio-native-tls = { workspace = true, optional = true }
+
+[dev-dependencies]
+dotenvy = "=0.15.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, optional = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, optional = true, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-openssl"] }

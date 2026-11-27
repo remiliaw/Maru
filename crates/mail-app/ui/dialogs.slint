@@ -1,0 +1,138 @@
+import { Button, CheckBox, LineEdit, ListView, Palette, TextEdit } from "std-widgets.slint";
+import { Caption, Rule } from "shared.slint";
+import { AccountForm, AttachmentRow, DraftForm } from "types.slint";
+
+export component Overlay inherits Rectangle {
+    background: #0007;
+    TouchArea {}
+    @children
+}
+
+component Sheet inherits Rectangle {
+    background: Palette.background;
+    border-color: Palette.foreground.with-alpha(0.22);
+    border-width: 1px;
+    border-radius: 12px;
+    @children
+}
+
+export component AccountDialog inherits Overlay {
+    in property <AccountForm> form;
+    in property <bool> busy;
+    in property <bool> valid;
+    in property <string> notice;
+    callback cancel;
+    callback edited;
+    callback verify(AccountForm, string);
+    callback save(AccountForm, string);
+    function values() -> AccountForm {
+        return { email: email.text, imap-host: imap.text, imap-port: imap-port.text,
+            imap-starttls: imap-tls.checked, smtp-host: smtp.text, smtp-port: smtp-port.text, smtp-starttls: smtp-tls.checked };
+    }
+    Sheet {
+        width: 522px; height: 424px;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 22px; spacing: 8px;
+            Text { text: "邮箱账号"; font-size: 24px; font-weight: 650; }
+            Caption { text: "填写邮箱地址和服务商提供的应用密码或授权码。"; }
+            email := LineEdit { text: root.form.email; placeholder-text: "邮箱地址"; enabled: !root.busy; edited => { root.edited(); } }
+            Rule { height: 1px; }
+            Caption { text: "IMAP 收信服务器"; }
+            HorizontalLayout {
+                spacing: 8px;
+                imap := LineEdit { text: root.form.imap-host; placeholder-text: "imap.example.com"; enabled: !root.busy; edited => { root.edited(); } }
+                imap-port := LineEdit { text: root.form.imap-port; placeholder-text: "993"; width: 79px; enabled: !root.busy; edited => { root.edited(); } }
+                imap-tls := CheckBox { text: "STARTTLS"; checked: root.form.imap-starttls; enabled: !root.busy; toggled => { root.edited(); } }
+            }
+            Caption { text: "SMTP 发信服务器"; }
+            HorizontalLayout {
+                spacing: 8px;
+                smtp := LineEdit { text: root.form.smtp-host; placeholder-text: "smtp.example.com"; enabled: !root.busy; edited => { root.edited(); } }
+                smtp-port := LineEdit { text: root.form.smtp-port; placeholder-text: "465"; width: 79px; enabled: !root.busy; edited => { root.edited(); } }
+                smtp-tls := CheckBox { text: "STARTTLS"; checked: root.form.smtp-starttls; enabled: !root.busy; toggled => { root.edited(); } }
+            }
+            secret := LineEdit {
+                placeholder-text: root.form.email == "" ? "应用密码或授权码" : "留空以沿用已保存的授权码";
+                input-type: password; enabled: !root.busy; edited => { root.edited(); }
+            }
+            Caption { text: root.notice; wrap: word-wrap; height: 45px; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                Button { text: "取消"; enabled: !root.busy; clicked => { root.cancel(); } }
+                Button { text: root.busy ? "正在连接…" : "测试连接"; enabled: !root.busy; clicked => { root.verify(root.values(), secret.text); } }
+                Button { text: "保存账号"; primary: true; enabled: !root.busy && root.valid; clicked => { root.save(root.values(), secret.text); } }
+            }
+        }
+    }
+}
+
+export component ComposeDialog inherits Overlay {
+    in property <DraftForm> draft;
+    in property <bool> busy;
+    in property <string> notice;
+    in property <[AttachmentRow]> attachments;
+    in property <string> attachment-total;
+    in property <bool> file-busy;
+    callback cancel(DraftForm);
+    callback change(DraftForm);
+    callback send(DraftForm);
+    callback add-files;
+    callback remove-file(int);
+    function values() -> DraftForm {
+        return { to: to-field.text, cc: cc-field.text, subject: subject-field.text, body: message.text, reply-id: root.draft.reply-id };
+    }
+    Sheet {
+        width: min(650px, root.width - 44px); height: min(525px, root.height - 32px);
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 21px; spacing: 9px;
+            Text { text: root.draft.reply-id == "" ? "写邮件" : "回复邮件"; font-size: 24px; font-weight: 650; }
+            to-field := LineEdit { text: root.draft.to; placeholder-text: "收件人（多个地址用逗号分隔）"; enabled: !root.busy; edited => { root.change(root.values()); } }
+            cc-field := LineEdit { text: root.draft.cc; placeholder-text: "抄送"; enabled: !root.busy; edited => { root.change(root.values()); } }
+            subject-field := LineEdit { text: root.draft.subject; placeholder-text: "主题"; enabled: !root.busy; edited => { root.change(root.values()); } }
+            message := TextEdit { text: root.draft.body; placeholder-text: "撰写邮件正文"; wrap: word-wrap; enabled: !root.busy; vertical-stretch: 1; edited => { root.change(root.values()); } }
+            HorizontalLayout {
+                spacing: 10px;
+                Button { text: root.file-busy ? "选择文件中…" : "添加附件"; enabled: !root.busy && !root.file-busy; clicked => { root.add-files(); } }
+                Caption { text: root.attachment-total; }
+            }
+            if root.attachments.length > 0: ListView {
+                height: min(root.attachments.length * 34px, 103px);
+                for attachment[index] in root.attachments: HorizontalLayout {
+                    height: 34px; spacing: 8px;
+                    Text { text: attachment.name; overflow: elide; horizontal-stretch: 1; }
+                    Caption { text: attachment.detail; }
+                    Button { text: "移除"; enabled: !root.busy && !root.file-busy; clicked => { root.remove-file(index); } }
+                }
+            }
+            if root.notice != "": Caption { text: root.notice; wrap: word-wrap; height: 35px; }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                Button { text: "保存草稿并关闭"; enabled: !root.busy && !root.file-busy; clicked => { root.cancel(root.values()); } }
+                Button { text: root.busy ? "发送中…" : "发送"; primary: true; enabled: !root.busy && !root.file-busy; clicked => { root.send(root.values()); } }
+            }
+        }
+    }
+}
+
+export component DeleteDialog inherits Overlay {
+    in property <bool> permanent;
+    callback cancel;
+    callback confirm;
+    Sheet {
+        width: 410px; height: 175px;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 20px; spacing: 12px;
+            Text { text: "删除这封邮件？"; font-size: 23px; font-weight: 650; }
+            Text { text: root.permanent ? "邮件将从服务器永久删除。" : "邮件将移至废纸篓。"; wrap: word-wrap; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout { alignment: end; spacing: 8px;
+                Button { text: "取消"; clicked => { root.cancel(); } }
+                Button { text: "删除"; primary: true; clicked => { root.confirm(); } }
+            }
+        }
+    }
+}

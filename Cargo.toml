@@ -1,0 +1,35 @@
+[workspace]
+members = ["crates/mail-core", "crates/mail-app"]
+default-members = ["crates/mail-app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+ammonia = "=4.2.5"
+anyhow = "=1.0.105"
+async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["std", "serde"] }
+keyring = { version = "=3.6.3", default-features = false }
+lettre = { version = "=0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
+mail-parser = { version = "=1.0.2", features = ["full_encoding"] }
+open = "=5.4.5"
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "backend-winit", "renderer-software"] }
+slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["rt", "sync"] }
+tokio-native-tls = "=0.3.1"
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

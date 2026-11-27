@@ -1,0 +1,26 @@
+From: Attachments <sender@example.com>
+To: recipient@example.com
+Subject: Mixed message
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix"
+
+--mix
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=UTF-8
+
+Preferred plain content.
+--alt
+Content-Type: text/html; charset=UTF-8
+Content-Transfer-Encoding: quoted-printable
+
+<p>Alternate =E4=BD=A0=E5=A5=BD.</p>
+--alt--
+--mix
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A.bin
+Content-Transfer-Encoding: base64
+
+AAEC/w==
+--mix--

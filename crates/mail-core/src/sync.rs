@@ -1,0 +1,433 @@
+//! Incremental IMAP synchronization and on-demand message loading.
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+use crate::{
+    ServiceError,
+    attachments::{self, AttachmentError},
+    imap_client::{FolderDelta, ImapClient, MessageChange},
+    parser::{ParseError, ParsedMail, parse_mail},
+    storage::{Storage, StorageError},
+};
+
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error(transparent)]
+    Imap(#[from] ServiceError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    #[error(transparent)]
+    Attachment(#[from] AttachmentError),
+    #[error("缓存中的对象属于另一邮箱账户")]
+    AccountMismatch,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SyncReport {
+    pub uid_validity: u32,
+    pub last_synced_uid: u32,
+    pub headers_fetched: usize,
+    pub flags_fetched: usize,
+    pub rebuilt: bool,
+}
+
+#[derive(Clone)]
+pub struct SyncEngine {
+    storage: Storage,
+    imap: ImapClient,
+}
+
+impl SyncEngine {
+    pub async fn save_attachment_as(
+        &self,
+        id: i64,
+        part_id: u32,
+        path: PathBuf,
+    ) -> Result<PathBuf, SyncError> {
+        let raw = self.attachment_source(id).await?;
+        Ok(
+            tokio::task::spawn_blocking(move || attachments::save_as(&raw, part_id, &path))
+                .await
+                .map_err(|_| ServiceError::WorkerUnavailable)??,
+        )
+    }
+    /// Writes the selected MIME part to a caller-selected directory without overwriting an existing file.
+    pub async fn save_attachment(
+        &self,
+        id: i64,
+        part_id: u32,
+        directory: &Path,
+    ) -> Result<PathBuf, SyncError> {
+        let raw = self.attachment_source(id).await?;
+        let directory = directory.to_owned();
+        Ok(
+            tokio::task::spawn_blocking(move || attachments::save(&raw, part_id, &directory))
+                .await
+                .map_err(|_| ServiceError::WorkerUnavailable)??,
+        )
+    }
+
+    async fn attachment_source(&self, id: i64) -> Result<Vec<u8>, SyncError> {
+        let state = self.storage.locate_message(id).await?;
+        if state.account_id != self.imap.account_id {
+            return Err(SyncError::AccountMismatch);
+        }
+        Ok(self
+            .imap
+            .fetch_raw_at(&state.remote_name, state.uid, Some(state.validity))
+            .await?)
+    }
+    pub async fn set_seen(&self, id: i64, seen: bool) -> Result<(), SyncError> {
+        self.mutate(id, MessageChange::Seen(seen), Some(seen)).await
+    }
+
+    pub async fn delete_message(&self, id: i64, trash: Option<String>) -> Result<(), SyncError> {
+        self.mutate(id, MessageChange::Delete { trash }, None).await
+    }
+
+    async fn mutate(
+        &self,
+        id: i64,
+        change: MessageChange,
+        seen: Option<bool>,
+    ) -> Result<(), SyncError> {
+        let state = self.storage.locate_message(id).await?;
+        if state.account_id != self.imap.account_id {
+            return Err(SyncError::AccountMismatch);
+        }
+        self.imap
+            .change_message(state.remote_name, state.uid, state.validity, change)
+            .await?;
+        self.storage.finish_mutation(id, seen).await?;
+        Ok(())
+    }
+    pub fn new(storage: Storage, imap: ImapClient) -> Self {
+        Self { storage, imap }
+    }
+
+    pub async fn sync_folder(&self, folder_id: &str) -> Result<SyncReport, SyncError> {
+        synchronize(&self.storage, &self.imap, folder_id).await
+    }
+
+    /// A cached body can open offline. Uncached bodies are fetched with the
+    /// expected UIDVALIDITY and stored before being returned.
+    pub async fn open_message(&self, message_id: i64) -> Result<ParsedMail, SyncError> {
+        open_message(&self.storage, &self.imap, message_id).await
+    }
+}
+
+trait MailboxSource {
+    fn account_id(&self) -> &str;
+    async fn delta(
+        &self,
+        folder: &str,
+        cursor: Option<(u32, u32)>,
+        cached: Vec<u32>,
+    ) -> Result<FolderDelta, ServiceError>;
+    async fn raw(&self, folder: &str, uid: u32, validity: u32) -> Result<Vec<u8>, ServiceError>;
+}
+
+impl MailboxSource for ImapClient {
+    fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    async fn delta(
+        &self,
+        folder: &str,
+        cursor: Option<(u32, u32)>,
+        cached: Vec<u32>,
+    ) -> Result<FolderDelta, ServiceError> {
+        self.folder_delta(folder, cursor, cached).await
+    }
+
+    async fn raw(&self, folder: &str, uid: u32, validity: u32) -> Result<Vec<u8>, ServiceError> {
+        self.fetch_raw_at(folder, uid, Some(validity)).await
+    }
+}
+
+async fn synchronize(
+    storage: &Storage,
+    source: &impl MailboxSource,
+    folder: &str,
+) -> Result<SyncReport, SyncError> {
+    let mut state = storage.folder_state(folder).await?;
+    if state.account_id != source.account_id() {
+        return Err(SyncError::AccountMismatch);
+    }
+    let cursor = state.validity.map(|validity| (validity, state.high_uid));
+    let cached = std::mem::take(&mut state.uids);
+    let delta = source.delta(&state.remote_name, cursor, cached).await?;
+    let report = SyncReport {
+        uid_validity: delta.validity,
+        last_synced_uid: delta.high_uid,
+        headers_fetched: delta.headers.len(),
+        flags_fetched: delta.flags.len(),
+        rebuilt: state
+            .validity
+            .is_some_and(|previous| previous != delta.validity),
+    };
+    storage.apply_delta(state, delta).await?;
+    Ok(report)
+}
+
+async fn open_message(
+    storage: &Storage,
+    source: &impl MailboxSource,
+    id: i64,
+) -> Result<ParsedMail, SyncError> {
+    let state = storage.body_state(id).await?;
+    if state.account_id != source.account_id() {
+        return Err(SyncError::AccountMismatch);
+    }
+    if let Some(body) = state.body {
+        return Ok(body);
+    }
+    let raw = source
+        .raw(&state.remote_name, state.uid, state.validity)
+        .await?;
+    let mail = tokio::task::spawn_blocking(move || parse_mail(&raw))
+        .await
+        .map_err(|_| ServiceError::WorkerUnavailable)??;
+    Ok(storage.save_body(id, mail).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Folder,
+        imap_client::{ImapHeader, MessageFlags},
+    };
+    use chrono::DateTime;
+    use rusqlite::Connection;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+    };
+
+    struct Response {
+        cursor: Option<(u32, u32)>,
+        cached: Vec<u32>,
+        delta: Result<FolderDelta, ServiceError>,
+    }
+
+    struct FakeSource {
+        responses: RefCell<VecDeque<Response>>,
+        body_fetches: Cell<u32>,
+    }
+
+    impl MailboxSource for FakeSource {
+        fn account_id(&self) -> &str {
+            "account"
+        }
+        async fn delta(
+            &self,
+            folder: &str,
+            cursor: Option<(u32, u32)>,
+            cached: Vec<u32>,
+        ) -> Result<FolderDelta, ServiceError> {
+            let next = self.responses.borrow_mut().pop_front().unwrap();
+            assert_eq!(
+                (folder, cursor, cached),
+                ("INBOX", next.cursor, next.cached)
+            );
+            next.delta
+        }
+        async fn raw(
+            &self,
+            folder: &str,
+            uid: u32,
+            validity: u32,
+        ) -> Result<Vec<u8>, ServiceError> {
+            assert_eq!((folder, uid, validity), ("INBOX", 100, 7));
+            self.body_fetches.set(self.body_fetches.get() + 1);
+            Ok(include_bytes!("../tests/fixtures/attachment.eml").to_vec())
+        }
+    }
+
+    fn header(uid: u32) -> ImapHeader {
+        ImapHeader {
+            uid,
+            subject: Some(format!("Subject {uid}")),
+            from_address: Some("sender@example.com".into()),
+            from_name: None,
+            date: DateTime::from_timestamp(i64::from(uid), 0),
+            seen: false,
+            starred: false,
+        }
+    }
+
+    fn batch(validity: u32, high_uid: u32, uids: &[u32]) -> FolderDelta {
+        FolderDelta {
+            validity,
+            high_uid,
+            headers: uids.iter().copied().map(header).collect(),
+            flags: vec![],
+        }
+    }
+
+    #[test]
+    fn incremental_cache_survives_replays_errors_and_uid_reuse() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("cache.sqlite");
+                let db = Storage::open(&path).await.unwrap();
+                db.save_account("account", "me@example.com", "Me")
+                    .await
+                    .unwrap();
+                let folder = Folder {
+                    id: "inbox".into(),
+                    account_id: "account".into(),
+                    display_name: "Inbox".into(),
+                    remote_name: "INBOX".into(),
+                };
+                db.save_folder(folder.clone()).await.unwrap();
+                assert!(
+                    db.save_folder(Folder {
+                        id: "unknown".into(),
+                        account_id: "missing".into(),
+                        ..folder.clone()
+                    })
+                    .await
+                    .is_err()
+                );
+                db.save_account("other", "other@example.com", "Other")
+                    .await
+                    .unwrap();
+                db.save_folder(Folder {
+                    id: "other-inbox".into(),
+                    account_id: "other".into(),
+                    ..folder
+                })
+                .await
+                .unwrap();
+                let first = Response {
+                    cursor: None,
+                    cached: vec![],
+                    delta: Ok(batch(7, 100, &[99, 100])),
+                };
+                let mut increment = batch(7, 101, &[101]);
+                increment.flags.push(MessageFlags {
+                    uid: 100,
+                    seen: true,
+                    starred: true,
+                });
+                let second = Response {
+                    cursor: Some((7, 100)),
+                    cached: vec![99, 100],
+                    delta: Ok(increment),
+                };
+                let failed = Response {
+                    cursor: Some((7, 101)),
+                    cached: vec![99, 100, 101],
+                    delta: Err(ServiceError::Timeout),
+                };
+                let reset = Response {
+                    cursor: Some((7, 101)),
+                    cached: vec![99, 100, 101],
+                    delta: Ok(batch(8, 100, &[100])),
+                };
+                let source = FakeSource {
+                    responses: RefCell::new([first, second, failed, reset].into()),
+                    body_fetches: Cell::new(0),
+                };
+
+                let initial = synchronize(&db, &source, "inbox").await.unwrap();
+                assert_eq!(
+                    (
+                        initial.uid_validity,
+                        initial.last_synced_uid,
+                        initial.rebuilt
+                    ),
+                    (7, 100, false)
+                );
+                let first_id = db.list("inbox", "", 0, 1).await.unwrap()[0].id;
+                let cached = open_message(&db, &source, first_id).await.unwrap();
+                let reopened = Storage::open(&path).await.unwrap();
+                assert_eq!(
+                    open_message(&reopened, &source, first_id).await.unwrap(),
+                    cached
+                );
+                assert_eq!(source.body_fetches.get(), 1);
+                assert_eq!(
+                    db.list("inbox", "preferRED plain", 0, 10)
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    db.list("inbox", "SENDER@EXAMPLE.COM", 0, 10)
+                        .await
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                assert!(db.list("other-inbox", "", 0, 10).await.unwrap().is_empty());
+                assert!(matches!(
+                    synchronize(&db, &source, "other-inbox").await,
+                    Err(SyncError::AccountMismatch)
+                ));
+
+                let stale = db.folder_state("inbox").await.unwrap();
+                synchronize(&db, &source, "inbox").await.unwrap();
+                assert!(matches!(
+                    db.apply_delta(stale, batch(7, 100, &[100])).await,
+                    Err(StorageError::Stale)
+                ));
+                let mut replay = batch(7, 101, &[101]);
+                replay.flags.push(MessageFlags {
+                    uid: 100,
+                    seen: true,
+                    starred: true,
+                });
+                db.apply_delta(db.folder_state("inbox").await.unwrap(), replay)
+                    .await
+                    .unwrap();
+                let found = db.list("inbox", "", 0, 10).await.unwrap();
+                assert_eq!(
+                    found.iter().map(|item| item.uid).collect::<Vec<_>>(),
+                    [101, 100, 99]
+                );
+                assert!(found[1].seen && found[1].starred && found[1].body_cached);
+                assert_eq!(found[1].id, first_id);
+
+                let invalid = batch(8, 102, &[102, 0]);
+                assert!(
+                    db.apply_delta(db.folder_state("inbox").await.unwrap(), invalid)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(db.list("inbox", "", 0, 10).await.unwrap(), found);
+                assert!(matches!(
+                    synchronize(&db, &source, "inbox").await,
+                    Err(SyncError::Imap(ServiceError::Timeout))
+                ));
+                assert!(synchronize(&db, &source, "inbox").await.unwrap().rebuilt);
+                let reset = db.list("inbox", "", 0, 10).await.unwrap();
+                assert_eq!(reset.len(), 1);
+                assert_eq!(reset[0].uid, 100);
+                assert_ne!(first_id, reset[0].id);
+                assert!(!reset[0].body_cached);
+                assert!(matches!(
+                    db.save_body(first_id, cached).await,
+                    Err(StorageError::Stale)
+                ));
+                let inspect = Connection::open(path).unwrap();
+                let mode: String = inspect
+                    .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                    .unwrap();
+                let attachments: u32 = inspect
+                    .query_row("SELECT count(*) FROM attachments", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+                assert_eq!(attachments, 0);
+            });
+    }
+}

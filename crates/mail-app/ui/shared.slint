@@ -1,0 +1,47 @@
+import { Palette } from "std-widgets.slint";
+export component Caption inherits Text {
+    font-size: 12px;
+    color: Palette.foreground;
+    opacity: 0.68;
+    overflow: elide;
+}
+
+export component Rule inherits Rectangle {
+    background: Palette.foreground.with-alpha(0.12);
+}
+
+export component Selectable inherits Rectangle {
+    in property <bool> selected;
+    in property <string> label;
+    callback activated();
+    border-radius: 5px;
+    background: selected ? Palette.accent-background.with-alpha(0.12)
+        : hit.has-hover ? Palette.foreground.with-alpha(0.05) : transparent;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: Palette.accent-background;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.activated(); }
+    forward-focus: focus;
+    if root.selected: Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: 18px;
+        border-radius: 2px;
+        background: Palette.accent-background;
+    }
+    @children
+    hit := TouchArea { clicked => { focus.focus(); root.activated(); } }
+    focus := FocusScope {
+        x: 0px;
+        width: 0px; // Pointer input belongs to the TouchArea.
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
