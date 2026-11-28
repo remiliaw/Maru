@@ -1,6 +1,28 @@
-export struct MailRow { id: string, sender: string, subject: string, snippet: string, date: string, unread: bool }
+export struct AccountRow { id: string, email: string, unread: string, state: string }
+export struct HistoryRow { id: string, label: string }
+export struct InlineRow { id: string, label: string, thumb: image }
+export struct LinkRow { host: string, url: string }
+export struct MailRow { checked: bool, thread-count: int, source: string, id: string, sender: string, subject: string, snippet: string, date: string, unread: bool }
 export struct FolderRow { id: string, name: string, unread: string }
 export struct AttachmentRow { id: string, name: string, detail: string }
-export struct AccountForm { email: string, imap-host: string, imap-port: string, imap-starttls: bool, smtp-host: string, smtp-port: string, smtp-starttls: bool }
-export struct DraftForm { to: string, cc: string, subject: string, body: string, reply-id: string }
+export struct AccountForm {
+    email: string,
+    provider-choice: int,
+    preset-matched: bool,
+    provider-name: string,
+    auth-hint: string,
+    oauth-required: bool,
+    oauth-available: bool,
+    oauth-mode: int,
+    manual-servers: bool,
+    imap-host: string,
+    imap-port: string,
+    imap-starttls: bool,
+    smtp-host: string,
+    smtp-port: string,
+    smtp-starttls: bool,
+    disable-sent-copy: bool,
+}
+export struct DraftForm { markdown: bool, forwarding: bool, sender-id: string, to: string, cc: string, subject: string, body: string, reply-id: string }
+export struct OutboxRow { id: string, subject: string, status: string, retryable: bool, confirm: bool, copy-only: bool }
 export struct Reading { id: string, subject: string, sender: string, recipients: string, date: string, text: string, rich: bool, replyable: bool }

@@ -3,13 +3,21 @@
 mod account;
 mod backend;
 mod files;
+mod icon;
+mod instance;
+#[cfg(test)]
+mod integration_tests;
+mod mailto;
+mod notifications;
 mod poll;
+#[cfg(windows)]
+mod windows_theme;
 
 use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use mail_core::credentials::Secret;
-use slint::ComponentHandle;
+use slint::{CloseRequestResponse, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use tokio::{runtime::Builder, sync::mpsc};
 
 use backend::BackendCommand;
@@ -31,7 +39,11 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
                         window.set_sending(false);
                         window.set_send_notice(message.into());
                     }
-                    BackendCommand::Verify(..) | BackendCommand::Save(..) => {
+                    BackendCommand::Verify(..)
+                    | BackendCommand::Save(..)
+                    | BackendCommand::Authorize(..)
+                    | BackendCommand::RemoveAccount => {
+                        window.set_authorizing(false);
                         window.set_account_busy(false);
                         window.set_account_notice(message.into());
                     }
@@ -106,7 +118,124 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
             handlers(BackendCommand::SaveAttachment(id, part));
         }
     });
+    let handlers = bind.clone();
+    window.on_discard_draft(move || handlers(BackendCommand::DiscardDraft));
+    let handlers = bind.clone();
+    window.on_show_outbox(move || handlers(BackendCommand::ShowOutbox));
+    let handlers = bind.clone();
+    window.on_retry_delivery(move |id, confirm| {
+        if let Ok(id) = id.parse() {
+            handlers(BackendCommand::RetryDelivery(id, confirm));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_keep_in_tray_changed(move |enabled| handlers(BackendCommand::KeepInTray(enabled)));
+    let handlers = bind.clone();
+    window.on_account_view(move |id| handlers(BackendCommand::AccountView(id.into())));
+    let handlers = bind.clone();
+    window.on_account_settings(move |add| handlers(BackendCommand::AccountSettings(add)));
+    let handlers = bind.clone();
+    window.on_remove_account(move || handlers(BackendCommand::RemoveAccount));
+    let handlers = bind.clone();
+    window.on_authorize_account(move |form| handlers(BackendCommand::Authorize(form)));
+    let handlers = bind.clone();
+    window.on_cancel_authorization(move || handlers(BackendCommand::CancelAuthorization));
+    let handlers = bind.clone();
+    window.on_thread_view(move |grouped| handlers(BackendCommand::ThreadView(grouped)));
+    let handlers = bind.clone();
+    window.on_history_open(move |id| {
+        if let Ok(id) = id.parse() {
+            handlers(BackendCommand::HistoryOpen(id));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_history_page(move |direction| handlers(BackendCommand::HistoryPage(direction)));
+    let handlers = bind.clone();
+    window.on_compose_reply(move |id, mode| {
+        if let Ok(id) = id.parse() {
+            handlers(BackendCommand::ComposeReply(id, mode));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_inline_open(move |id, part| {
+        if let (Ok(id), Ok(part)) = (id.parse(), part.parse()) {
+            handlers(BackendCommand::InlineImage(id, part));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_inspect_link(move |id, index| {
+        if let (Ok(id), Ok(index)) = (id.parse(), usize::try_from(index)) {
+            handlers(BackendCommand::InspectLink(id, index));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_open_link(move || handlers(BackendCommand::OpenLink));
+    let handlers = bind.clone();
+    window.on_multi_select_changed(move |enabled| handlers(BackendCommand::MultiSelect(enabled)));
+    let handlers = bind.clone();
+    window.on_toggle_selection(move |id| {
+        if let Ok(id) = id.parse() {
+            handlers(BackendCommand::ToggleSelection(id));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_batch_mail(move |action| {
+        use mail_core::sync::BatchAction;
+        let action = match action {
+            0 => BatchAction::Seen(true),
+            1 => BatchAction::Seen(false),
+            2 => BatchAction::Archive,
+            3 => BatchAction::Delete,
+            _ => return,
+        };
+        handlers(BackendCommand::Batch(action));
+    });
+    let handlers = bind.clone();
+    window.on_modal_changed(move |modal| handlers(BackendCommand::ModalChanged(modal)));
+    let handlers = bind.clone();
+    window.on_link_draft(move || handlers(BackendCommand::LinkDraft));
     window.on_send_mail(move |draft| bind(BackendCommand::Send(draft)));
+}
+
+fn tray_image() -> Image {
+    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+        &icon::pixels(32),
+        32,
+        32,
+    ))
+}
+
+fn configure_tray(window: &AppWindow) -> Result<MaruTray> {
+    let tray = MaruTray::new().context("创建系统托盘失败")?;
+    tray.set_tray_image(tray_image());
+    let weak = window.as_weak();
+    tray.on_open(move || {
+        if let Some(window) = weak.upgrade()
+            && window.show().is_ok()
+        {
+            window.window().set_minimized(false);
+        }
+    });
+    let weak = window.as_weak();
+    tray.on_sync(move || {
+        if let Some(window) = weak.upgrade() {
+            window.invoke_sync_mail();
+        }
+    });
+    tray.on_exit(|| {
+        let _ = slint::quit_event_loop();
+    });
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || {
+        if weak
+            .upgrade()
+            .is_none_or(|window| !window.get_keep_in_tray())
+        {
+            let _ = slint::quit_event_loop();
+        }
+        CloseRequestResponse::HideWindow
+    });
+    Ok(tray)
 }
 
 fn main() -> Result<()> {
@@ -114,9 +243,36 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .try_init()
         .map_err(|error| anyhow!("初始化日志失败：{error}"))?;
+    let uri = std::env::args_os().skip(1).find_map(|arg| {
+        let value = arg.into_string().ok()?;
+        value
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+            .then_some(value)
+    });
+    let activation = uri.as_deref().map(mailto::parse).transpose()?;
+    let instance = match instance::start(&backend::data_directory()?, uri.as_deref())? {
+        instance::Startup::Forwarded => return Ok(()),
+        instance::Startup::Primary(instance) => instance,
+    };
     let window = AppWindow::new().context("创建主窗口失败")?;
+    window.set_provider_names(account::provider_names());
+    window.on_update_provider(account::update_provider);
     let (commands, receiver) = mpsc::channel(64);
-    connect(&window, commands);
+    connect(&window, commands.clone());
+    if let Some(activation) = activation {
+        commands
+            .try_send(BackendCommand::Activation(Some(activation)))
+            .map_err(|_| anyhow!("无法打开邮件链接"))?;
+    }
+    let mut listener = instance
+        .listen(move |value| commands.try_send(BackendCommand::Activation(value)).is_ok())?;
+    let tray = configure_tray(&window)?;
+    #[cfg(windows)]
+    windows_theme::connect(&window);
+    window.show().context("显示主窗口失败")?;
+    #[cfg(windows)]
+    windows_theme::apply(&window);
 
     let runtime = Builder::new_current_thread()
         .enable_all()
@@ -127,7 +283,10 @@ fn main() -> Result<()> {
         .name("maru-backend".into())
         .spawn(move || runtime.block_on(backend::run(weak, receiver)))
         .context("启动后台线程失败")?;
-    let result = window.run();
+    let result = slint::run_event_loop_until_quit();
+    let _instance_guard = listener.stop();
+    drop(tray);
+    let _ = window.hide();
     drop(window);
     worker.join().map_err(|_| anyhow!("后台线程意外终止"))?;
     result.context("窗口事件循环失败")

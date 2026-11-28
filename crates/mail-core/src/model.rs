@@ -1,28 +1,87 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TlsMode {
-    Implicit,
-    StartTlsRequired,
-}
+use crate::providers::{SecurityMode, detect_provider_by_email, requires_imap_id_for_host};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub tls: TlsMode,
+    pub tls: SecurityMode,
 }
 
 /// The account ID identifies the keyring entries. Secrets never belong in this model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredAccountConfig")]
 pub struct AccountConfig {
     pub id: String,
     pub display_name: String,
     pub email: String,
     pub imap: ServerConfig,
     pub smtp: ServerConfig,
+    pub provider_id: Option<String>,
+    pub imap_security: SecurityMode,
+    pub smtp_security: SecurityMode,
+    pub requires_imap_id: bool,
+    pub smtp_auto_saves_sent: bool,
+    pub disable_sent_copy: bool,
+}
+
+// Existing desktop profiles store the protocol settings as JSON in desktop_values.
+// Older payloads only carry the security modes inside the server configurations.
+#[derive(Deserialize)]
+struct StoredAccountConfig {
+    id: String,
+    display_name: String,
+    email: String,
+    imap: ServerConfig,
+    smtp: ServerConfig,
+    provider_id: Option<String>,
+    imap_security: Option<SecurityMode>,
+    smtp_security: Option<SecurityMode>,
+    requires_imap_id: Option<bool>,
+    smtp_auto_saves_sent: Option<bool>,
+    #[serde(default)]
+    disable_sent_copy: bool,
+}
+
+impl From<StoredAccountConfig> for AccountConfig {
+    fn from(stored: StoredAccountConfig) -> Self {
+        let mut imap = stored.imap;
+        let mut smtp = stored.smtp;
+        imap.tls = stored.imap_security.unwrap_or(imap.tls);
+        smtp.tls = stored.smtp_security.unwrap_or(smtp.tls);
+        let legacy_preset = detect_provider_by_email(&stored.email).filter(|preset| {
+            preset.imap_host.eq_ignore_ascii_case(&imap.host)
+                && preset.smtp_host.eq_ignore_ascii_case(&smtp.host)
+        });
+        let provider_id =
+            if stored.requires_imap_id.is_none() && stored.smtp_auto_saves_sent.is_none() {
+                stored
+                    .provider_id
+                    .or_else(|| legacy_preset.map(|preset| preset.id.into()))
+            } else {
+                stored.provider_id
+            };
+        Self {
+            id: stored.id,
+            display_name: stored.display_name,
+            email: stored.email,
+            provider_id,
+            imap_security: imap.tls,
+            smtp_security: smtp.tls,
+            requires_imap_id: stored
+                .requires_imap_id
+                .unwrap_or_else(|| requires_imap_id_for_host(&imap.host)),
+            smtp_auto_saves_sent: stored
+                .smtp_auto_saves_sent
+                .unwrap_or_else(|| legacy_preset.is_some_and(|preset| preset.smtp_auto_saves_sent)),
+            disable_sent_copy: stored.disable_sent_copy,
+            imap,
+            smtp,
+        }
+    }
 }
 
 /// Folder and message IDs are opaque, locally unique cache keys.

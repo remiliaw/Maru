@@ -1,9 +1,22 @@
-import { Button, TextEdit, Palette, ListView } from "std-widgets.slint";
-import { Caption, Rule, Selectable } from "shared.slint";
-import { AttachmentRow, Reading } from "types.slint";
+import { Button, ScrollView, Palette, ListView } from "std-widgets.slint";
+import { AppStyle, Caption, Rule, Selectable } from "shared.slint";
+import { AttachmentRow, HistoryRow, InlineRow, LinkRow, Reading } from "types.slint";
 
 export component Reader inherits Rectangle {
     in property <Reading> mail;
+    in property <[HistoryRow]> history;
+    in property <[InlineRow]> inline-images;
+    in property <[LinkRow]> links;
+    in property <bool> history-more;
+    callback history-open(string);
+    callback history-page(int);
+    in property <bool> history-back;
+    callback inline-open(string);
+    callback inspect-link(int);
+    callback reply-all;
+    callback forward;
+    property <bool> show-links;
+    property <bool> show-history;
     in property <[AttachmentRow]> attachments;
     in property <bool> configured;
     in property <bool> interactive;
@@ -19,12 +32,13 @@ export component Reader inherits Rectangle {
     callback browser;
     callback save-file(string);
     if root.mail.id == "": VerticalLayout {
-        alignment: center; spacing: 12px; padding: 34px;
+        alignment: center; spacing: 8px; padding: 24px;
         Text {
             text: root.configured ? "选择一封邮件" : "欢迎使用 Maru";
-            font-size: 30px; font-weight: 650; horizontal-alignment: center;
+            font-size: 20px; font-weight: 600; height: 28px; horizontal-alignment: center;
         }
-        Caption {
+        Text {
+            font-size: 14px; height: 20px; color: AppStyle.secondary-text;
             text: root.configured ? "邮件正文和附件将在这里显示。" : "添加邮箱账号，开始收发邮件。";
             horizontal-alignment: center;
         }
@@ -34,26 +48,128 @@ export component Reader inherits Rectangle {
         }
     }
     if root.mail.id != "": VerticalLayout {
-        padding: 23px; spacing: 9px;
-        Text { text: root.mail.subject; font-size: 27px; font-weight: 650; wrap: word-wrap; max-height: 76px; overflow: elide; }
-        Text { text: root.mail.sender; overflow: elide; font-weight: 650; }
-        Caption { text: root.mail.recipients == "" ? root.mail.date : "收件人 " + root.mail.recipients + "  ·  " + root.mail.date; }
+        padding: 24px; spacing: 8px;
+        Text { text: root.mail.subject; font-size: 20px; font-weight: 600; wrap: word-wrap; min-height: 28px; max-height: 56px; overflow: elide; accessible-role: text; accessible-label: root.mail.subject; }
+        Text { text: root.mail.sender; overflow: elide; font-size: 14px; font-weight: 600; height: 20px; accessible-label: root.mail.sender; }
+        HorizontalLayout {
+            height: 16px; spacing: 8px;
+            if root.mail.recipients != "": Caption {
+                text: "收件人 " + root.mail.recipients;
+                horizontal-stretch: 1; accessible-label: self.text;
+            }
+            Caption { text: root.mail.date; }
+        }
         HorizontalLayout {
             spacing: 6px; alignment: start;
-            Button { text: "回复"; enabled: root.interactive && root.mail.replyable && !root.loading; clicked => { root.reply(); } }
-            Button { text: root.unread ? "标为已读" : "标为未读"; enabled: root.interactive && !root.mutating; clicked => { root.set-read(); } }
-            Button { text: "删除"; enabled: root.interactive && !root.mutating; clicked => { root.delete(); } }
-            if root.mail.rich: Button { text: "在浏览器查看原版"; enabled: root.interactive; clicked => { root.browser(); } }
+            Button { height: 34px; text: "回复"; enabled: root.interactive && root.mail.replyable && !root.loading; clicked => { root.reply(); } }
+            Button { height: 34px; text: "回复全部"; enabled: root.interactive && root.mail.replyable && !root.loading; clicked => { root.reply-all(); } }
+            Button { height: 34px; text: "转发"; enabled: root.interactive && !root.loading && root.error == ""; clicked => { root.forward(); } }
+            if root.history.length > 0: Button {
+                height: 34px; text: root.show-history ? "收起会话" : "会话历史"; enabled: root.interactive;
+                clicked => { root.show-history = !root.show-history; if root.show-history { root.show-links = false; } }
+            }
+            Rectangle {
+                width: 36px; height: 34px;
+                Button {
+                    width: parent.width; height: parent.height; accessible-label: "更多邮件操作";
+                    enabled: root.interactive;
+                    clicked => { actions.show(); }
+                }
+                for index in 3: Rectangle {
+                    x: (parent.width - 15px) / 2 + index * 6px;
+                    y: (parent.height - self.height) / 2;
+                    width: 3px; height: 3px; border-radius: 1.5px;
+                    background: root.interactive ? Palette.foreground : AppStyle.secondary-text;
+                }
+                actions := PopupWindow {
+                    x: parent.width - self.width; y: parent.height + 4px;
+                    width: 188px; height: root.mail.rich ? 122px : 86px;
+                    close-policy: close-on-click-outside;
+                    Rectangle {
+                        background: Palette.background; border-radius: 8px;
+                        border-width: 1px; border-color: AppStyle.outline;
+                        VerticalLayout {
+                            padding: 6px; spacing: 4px;
+                            Button { height: 32px; text: root.unread ? "标为已读" : "标为未读"; enabled: !root.mutating; clicked => { actions.close(); root.set-read(); } }
+                            if root.mail.rich: Button { height: 32px; text: "在浏览器查看原版"; clicked => { actions.close(); root.browser(); } }
+                            Button { height: 32px; text: "删除"; enabled: !root.mutating; clicked => { actions.close(); root.delete(); } }
+                        }
+                    }
+                }
+            }
         }
         Rule { height: 1px; }
         if root.loading || root.error != "": Caption {
             text: root.loading ? "正在加载正文…" : root.error;
             height: 28px; wrap: word-wrap;
         }
-        TextEdit { text: root.mail.text; read-only: true; enabled: root.interactive; wrap: word-wrap; vertical-stretch: 1; }
+        if root.show-history && root.history.length > 0: ListView {
+            height: min(root.history.length * 28px, 84px);
+            for item in root.history: Selectable {
+                height: 28px; selected: item.id == root.mail.id; label: item.label;
+                activated => { if root.interactive { root.history-open(item.id); } }
+                Caption { x: 8px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; text: item.label; }
+            }
+        }
+        if root.show-history && (root.history-more || root.history-back): HorizontalLayout {
+            spacing: 6px; alignment: start;
+            Button { text: "较新"; enabled: root.interactive && root.history-back; clicked => { root.history-page(-1); } }
+            Button { text: "较早"; enabled: root.interactive && root.history-more; clicked => { root.history-page(1); } }
+        }
+        Rectangle {
+            border-width: 1px; border-color: AppStyle.outline; border-radius: 4px;
+            background: Palette.control-background; vertical-stretch: 1;
+            body-scroll := ScrollView {
+                x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                enabled: root.interactive; horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, body-text.preferred-height + 24px);
+                changed visible-width => { self.content-x = 0px; }
+                body-text := TextInput {
+                    x: 12px; y: 12px; width: max(1px, body-scroll.visible-width - 40px);
+                    height: self.preferred-height;
+                    page-height: body-scroll.visible-height;
+                    cursor-position-changed(position) => {
+                        let cursor-y = position.y + self.y;
+                        if cursor-y + body-scroll.content-y < 0px {
+                            body-scroll.content-y = -cursor-y;
+                        } else if cursor-y + body-scroll.content-y > body-scroll.visible-height - 20px {
+                            body-scroll.content-y = max(body-scroll.visible-height - body-scroll.content-height,
+                                body-scroll.visible-height - cursor-y - 20px);
+                        }
+                    }
+                    text: root.mail.text; font-size: 14px; color: Palette.foreground;
+                    enabled: root.interactive; single-line: false; read-only: true; wrap: word-wrap;
+                }
+            }
+        }
+        if root.inline-images.length > 0: HorizontalLayout {
+            height: 55px; spacing: 6px; alignment: start;
+            for item in root.inline-images: Selectable {
+                width: 54px; height: 52px; label: "打开 " + item.label;
+                activated => { if root.interactive { root.inline-open(item.id); } }
+                Image { width: parent.width; height: parent.height; source: item.thumb; image-fit: contain; }
+            }
+        }
+        if root.links.length > 0: Button {
+            text: root.show-links ? "收起邮件链接" : "查看邮件链接（" + root.links.length + "）";
+            enabled: root.interactive; clicked => { root.show-links = !root.show-links; if root.show-links { root.show-history = false; } }
+        }
+        if root.show-links && root.links.length > 0: ListView {
+            height: min(root.links.length * 43px, 86px);
+            for item[index] in root.links: Selectable {
+                height: 43px; label: "检查链接 " + item.url;
+                activated => { if root.interactive { root.inspect-link(index); } }
+                VerticalLayout {
+                    padding-left: 8px; padding-right: 16px;
+                    Text { text: item.host; overflow: elide; }
+                    Caption { text: item.url; }
+                }
+            }
+        }
         if root.attachments.length > 0: Caption { text: "附件（" + root.attachments.length + "）"; }
         if root.attachments.length > 0: ListView {
-            height: min(root.attachments.length * 29px, 88px);
+            height: min(root.attachments.length * 33px, 66px);
             for attachment in root.attachments: Selectable {
                 height: 33px;
                 label: "保存附件 " + attachment.name;

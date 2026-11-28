@@ -9,11 +9,12 @@ publish.workspace = true
 default = ["mail-services"]
 mail-protocols = [
     "dep:async-imap", "dep:base64", "dep:keyring",
-    "dep:lettre", "dep:log", "dep:mail-parser", "dep:tokio", "dep:tokio-native-tls",
+    "dep:lettre", "dep:pulldown-cmark", "dep:log", "dep:mail-parser", "dep:url", "dep:tokio", "dep:tokio-native-tls",
 ]
 mail-services = [
     "mail-protocols", "dep:ammonia", "dep:html5ever", "dep:markup5ever_rcdom",
-    "dep:open", "dep:rusqlite", "dep:tempfile",
+    "dep:open", "dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:sha2",
+    "dep:ureq", "dep:serde_json", "dep:image", "dep:percent-encoding",
 ]
 
 [dependencies]
@@ -21,6 +22,9 @@ ammonia = { workspace = true, optional = true }
 async-imap = { workspace = true, optional = true }
 base64 = { version = "=0.23.1", optional = true }
 chrono.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
+percent-encoding = { version = "=2.3.2", optional = true }
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"], optional = true }
 html5ever = { version = "=0.40.1", optional = true }
 lettre = { workspace = true, optional = true }
 # async-imap logs raw LOGIN and AUTHENTICATE commands at trace level.
@@ -29,14 +33,20 @@ mail-parser = { workspace = true, optional = true }
 markup5ever_rcdom = { version = "=0.40.1", optional = true }
 open = { workspace = true, optional = true }
 rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
+getrandom = { version = "=0.4.3", optional = true }
+sha2 = { version = "=0.11.2", default-features = false, optional = true }
+ureq = { version = "=3.5.2", default-features = false, features = ["native-tls-no-default"], optional = true }
+url = { version = "=2.5.9", optional = true }
+serde_json = { version = "=1.0.154", optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tempfile = { version = "=3.27.0", optional = true }
-tokio = { workspace = true, features = ["net", "time"], optional = true }
+tokio = { workspace = true, features = ["net", "time", "io-util", "macros"], optional = true }
 tokio-native-tls = { workspace = true, optional = true }
 
 [dev-dependencies]
 dotenvy = "=0.15.7"
+serde_json = "=1.0.154"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { workspace = true, optional = true, features = ["windows-native"] }

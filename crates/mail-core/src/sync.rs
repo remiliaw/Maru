@@ -1,5 +1,7 @@
 //! Incremental IMAP synchronization and on-demand message loading.
 use std::path::{Path, PathBuf};
+mod batch;
+pub use batch::{BatchAction, BatchResult, MAX_BATCH};
 use thiserror::Error;
 
 use crate::{
@@ -31,6 +33,14 @@ pub struct SyncReport {
     pub headers_fetched: usize,
     pub flags_fetched: usize,
     pub rebuilt: bool,
+    pub new_unread: Option<NewUnread>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewUnread {
+    pub count: usize,
+    pub sender: String,
+    pub subject: String,
 }
 
 #[derive(Clone)]
@@ -69,8 +79,24 @@ impl SyncEngine {
         )
     }
 
+    pub async fn forward_attachments(
+        &self,
+        id: i64,
+        selected: Vec<u32>,
+    ) -> Result<Vec<crate::smtp_client::ForwardedAttachment>, SyncError> {
+        let raw = self.attachment_source(id).await?;
+        Ok(tokio::task::spawn_blocking(move || {
+            crate::smtp_client::forward_attachments(&raw, &selected)
+        })
+        .await
+        .map_err(|_| ServiceError::WorkerUnavailable)??)
+    }
+
     async fn attachment_source(&self, id: i64) -> Result<Vec<u8>, SyncError> {
-        let state = self.storage.locate_message(id).await?;
+        let state = self
+            .storage
+            .locate_message(&self.imap.account_id, id)
+            .await?;
         if state.account_id != self.imap.account_id {
             return Err(SyncError::AccountMismatch);
         }
@@ -93,14 +119,19 @@ impl SyncEngine {
         change: MessageChange,
         seen: Option<bool>,
     ) -> Result<(), SyncError> {
-        let state = self.storage.locate_message(id).await?;
+        let state = self
+            .storage
+            .locate_message(&self.imap.account_id, id)
+            .await?;
         if state.account_id != self.imap.account_id {
             return Err(SyncError::AccountMismatch);
         }
         self.imap
-            .change_message(state.remote_name, state.uid, state.validity, change)
+            .change_message(state.remote_name, vec![state.uid], state.validity, change)
             .await?;
-        self.storage.finish_mutation(id, seen).await?;
+        self.storage
+            .finish_mutation(&self.imap.account_id, id, seen)
+            .await?;
         Ok(())
     }
     pub fn new(storage: Storage, imap: ImapClient) -> Self {
@@ -109,6 +140,18 @@ impl SyncEngine {
 
     pub async fn sync_folder(&self, folder_id: &str) -> Result<SyncReport, SyncError> {
         synchronize(&self.storage, &self.imap, folder_id).await
+    }
+
+    /// Fetch details missing from a body cached before conversation/media indexing.
+    pub async fn refresh_message_details(&self, id: i64) -> Result<ParsedMail, SyncError> {
+        let raw = self.attachment_source(id).await?;
+        let mail = tokio::task::spawn_blocking(move || parse_mail(&raw))
+            .await
+            .map_err(|_| ServiceError::WorkerUnavailable)??;
+        Ok(self
+            .storage
+            .save_body(&self.imap.account_id, id, mail)
+            .await?)
     }
 
     /// A cached body can open offline. Uncached bodies are fetched with the
@@ -153,14 +196,35 @@ async fn synchronize(
     source: &impl MailboxSource,
     folder: &str,
 ) -> Result<SyncReport, SyncError> {
-    let mut state = storage.folder_state(folder).await?;
+    let mut state = storage.folder_state(source.account_id(), folder).await?;
     if state.account_id != source.account_id() {
         return Err(SyncError::AccountMismatch);
     }
     let cursor = state.validity.map(|validity| (validity, state.high_uid));
     let cached = std::mem::take(&mut state.uids);
     let delta = source.delta(&state.remote_name, cursor, cached).await?;
+    let new_unread = cursor
+        .filter(|(validity, _)| *validity == delta.validity)
+        .filter(|_| state.remote_name.eq_ignore_ascii_case("INBOX"))
+        .and_then(|(_, prev_uid)| {
+            let mut unread = delta
+                .headers
+                .iter()
+                .filter(|header| header.uid > prev_uid && !header.seen);
+            let first = unread.next()?;
+            Some(NewUnread {
+                count: 1 + unread.count(),
+                sender: first
+                    .from_name
+                    .as_ref()
+                    .or(first.from_address.as_ref())
+                    .cloned()
+                    .unwrap_or_default(),
+                subject: first.subject.clone().unwrap_or_default(),
+            })
+        });
     let report = SyncReport {
+        new_unread,
         uid_validity: delta.validity,
         last_synced_uid: delta.high_uid,
         headers_fetched: delta.headers.len(),
@@ -178,7 +242,7 @@ async fn open_message(
     source: &impl MailboxSource,
     id: i64,
 ) -> Result<ParsedMail, SyncError> {
-    let state = storage.body_state(id).await?;
+    let state = storage.body_state(source.account_id(), id).await?;
     if state.account_id != source.account_id() {
         return Err(SyncError::AccountMismatch);
     }
@@ -191,7 +255,7 @@ async fn open_message(
     let mail = tokio::task::spawn_blocking(move || parse_mail(&raw))
         .await
         .map_err(|_| ServiceError::WorkerUnavailable)??;
-    Ok(storage.save_body(id, mail).await?)
+    Ok(storage.save_body(source.account_id(), id, mail).await?)
 }
 
 #[cfg(test)]
@@ -250,6 +314,7 @@ mod tests {
 
     fn header(uid: u32) -> ImapHeader {
         ImapHeader {
+            thread: Default::default(),
             uid,
             subject: Some(format!("Subject {uid}")),
             from_address: Some("sender@example.com".into()),
@@ -339,6 +404,7 @@ mod tests {
                 };
 
                 let initial = synchronize(&db, &source, "inbox").await.unwrap();
+                assert!(initial.new_unread.is_none());
                 assert_eq!(
                     (
                         initial.uid_validity,
@@ -347,7 +413,7 @@ mod tests {
                     ),
                     (7, 100, false)
                 );
-                let first_id = db.list("inbox", "", 0, 1).await.unwrap()[0].id;
+                let first_id = db.list("account", "inbox", "", 0, 1).await.unwrap()[0].id;
                 let cached = open_message(&db, &source, first_id).await.unwrap();
                 let reopened = Storage::open(&path).await.unwrap();
                 assert_eq!(
@@ -356,27 +422,40 @@ mod tests {
                 );
                 assert_eq!(source.body_fetches.get(), 1);
                 assert_eq!(
-                    db.list("inbox", "preferRED plain", 0, 10)
+                    db.list("account", "inbox", "preferRED plain", 0, 10)
                         .await
                         .unwrap()
                         .len(),
                     1
                 );
                 assert_eq!(
-                    db.list("inbox", "SENDER@EXAMPLE.COM", 0, 10)
+                    db.list("account", "inbox", "SENDER@EXAMPLE.COM", 0, 10)
                         .await
                         .unwrap()
                         .len(),
                     2
                 );
-                assert!(db.list("other-inbox", "", 0, 10).await.unwrap().is_empty());
+                assert!(
+                    db.list("other", "other-inbox", "", 0, 10)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
                 assert!(matches!(
                     synchronize(&db, &source, "other-inbox").await,
-                    Err(SyncError::AccountMismatch)
+                    Err(SyncError::Storage(StorageError::NotFound))
                 ));
 
-                let stale = db.folder_state("inbox").await.unwrap();
-                synchronize(&db, &source, "inbox").await.unwrap();
+                let stale = db.folder_state("account", "inbox").await.unwrap();
+                let incremental = synchronize(&db, &source, "inbox").await.unwrap();
+                assert_eq!(
+                    incremental.new_unread,
+                    Some(NewUnread {
+                        count: 1,
+                        sender: "sender@example.com".into(),
+                        subject: "Subject 101".into(),
+                    })
+                );
                 assert!(matches!(
                     db.apply_delta(stale, batch(7, 100, &[100])).await,
                     Err(StorageError::Stale)
@@ -387,10 +466,10 @@ mod tests {
                     seen: true,
                     starred: true,
                 });
-                db.apply_delta(db.folder_state("inbox").await.unwrap(), replay)
+                db.apply_delta(db.folder_state("account", "inbox").await.unwrap(), replay)
                     .await
                     .unwrap();
-                let found = db.list("inbox", "", 0, 10).await.unwrap();
+                let found = db.list("account", "inbox", "", 0, 10).await.unwrap();
                 assert_eq!(
                     found.iter().map(|item| item.uid).collect::<Vec<_>>(),
                     [101, 100, 99]
@@ -400,23 +479,24 @@ mod tests {
 
                 let invalid = batch(8, 102, &[102, 0]);
                 assert!(
-                    db.apply_delta(db.folder_state("inbox").await.unwrap(), invalid)
+                    db.apply_delta(db.folder_state("account", "inbox").await.unwrap(), invalid)
                         .await
                         .is_err()
                 );
-                assert_eq!(db.list("inbox", "", 0, 10).await.unwrap(), found);
+                assert_eq!(db.list("account", "inbox", "", 0, 10).await.unwrap(), found);
                 assert!(matches!(
                     synchronize(&db, &source, "inbox").await,
                     Err(SyncError::Imap(ServiceError::Timeout))
                 ));
-                assert!(synchronize(&db, &source, "inbox").await.unwrap().rebuilt);
-                let reset = db.list("inbox", "", 0, 10).await.unwrap();
+                let rebuilt = synchronize(&db, &source, "inbox").await.unwrap();
+                assert!(rebuilt.rebuilt && rebuilt.new_unread.is_none());
+                let reset = db.list("account", "inbox", "", 0, 10).await.unwrap();
                 assert_eq!(reset.len(), 1);
                 assert_eq!(reset[0].uid, 100);
                 assert_ne!(first_id, reset[0].id);
                 assert!(!reset[0].body_cached);
                 assert!(matches!(
-                    db.save_body(first_id, cached).await,
+                    db.save_body("account", first_id, cached).await,
                     Err(StorageError::Stale)
                 ));
                 let inspect = Connection::open(path).unwrap();

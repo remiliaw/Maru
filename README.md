@@ -20,6 +20,9 @@ Windows Release 文件为 `target/release/mail-app.exe`。它使用 Windows GUI 
 2. 点击「测试连接」，通过 IMAP 和 SMTP 检查后保存。授权码存入系统凭据库。打开文件夹后可搜索主题、发件人或已缓存的正文。
 3. 在阅读窗格点击附件，选择保存位置。已存在的同名文件会被保留。在写信窗格可一次选择多个附件，并单独移除。每封邮件最多 12 个附件，合计最多 16 MiB。草稿保留文件路径，发送前请保留这些文件。单封传入原文的读取上限为 64 MiB。
 4. 在主窗口使用 `Ctrl+N` 写邮件、`Ctrl+R` 回复当前邮件、`Ctrl+F` 聚焦搜索、`F5` 手动同步。后台会轮询收件箱及当前文件夹，断线后逐步延长重试间隔。
+5. 编辑中的草稿会自动保存，也可在写信窗口丢弃。点击发送后可在「发件箱」查看投递状态。网络恢复后队列会自动重试，也可手动触发。投递结果未知时，先检查是否已送达再确认重试。
+6. 勾选「关闭时留在托盘」可继续后台同步。托盘菜单提供打开主窗口、立即同步和退出。Linux 需桌面支持 StatusNotifierItem；系统通知需在桌面设置中启用。
+7. 已发送邮件由服务商自动留底，或由 Maru 使用 IMAP 留底。可在账号设置中关闭 Maru 的留底。
 
 ## 环境变量
 
@@ -27,6 +30,7 @@ Windows Release 文件为 `target/release/mail-app.exe`。它使用 Windows GUI 
 | --- | --- |
 | `MARU_DATA_DIR` | 指定本地 SQLite 目录。Windows 默认 `%LOCALAPPDATA%\Maru`，macOS 默认 `~/Library/Application Support/Maru`，Linux 默认 `${XDG_DATA_HOME:-~/.local/share}/maru`。 |
 | `MARU_SYNC_SECONDS` | 成功同步后的轮询间隔，默认 180 秒。接受 1 至 3600 秒。断线后按 5 秒起步、最长 300 秒指数退避，长时间暂停后立即探测。 |
+| `MARU_WINDOWS_APP_ID` | Windows 打包版本可指定已注册的通知应用标识。便携版使用系统自带通知标识，Windows 可能显示 PowerShell 为来源。 |
 
 如需用自己的邮箱手动跑协议集成测试，可在项目根目录的 `.env` 填写 `MAIL_IMAP_HOST`、`MAIL_SMTP_HOST`、`MAIL_USER` 和 `MAIL_PASS`，然后运行：
 
@@ -35,3 +39,49 @@ cargo test -p mail-core --test real_mail real_mail_round_trip -- --ignored --exa
 ```
 
 该测试会向自己的邮箱发送一封验证邮件。其他 TLS、端口和协议认证配置见 [PLAN.md](PLAN.md)。
+
+## Windows 11 打包和协议注册
+
+使用 Rust MSVC 工具链与带 Windows SDK 的 Visual Studio Build Tools 构建。
+
+```powershell
+cargo clippy --workspace -- -D warnings
+cargo test --workspace
+cargo build --release --locked
+```
+
+发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。将 `target/release/mail-app.exe` 和 `README.md` 放入 ZIP 即可分发。解压到本机固定路径后再注册协议。缓存和凭据分别保存在用户数据目录及系统凭据库。
+
+Windows 11 22H2 起，系统可对原生窗口框架绘制 Mica。Slint 软件渲染的内容区使用 Fluent 纯色。旧系统或 DWM 拒绝材质时，应用继续使用 Fluent 纯色。主题菜单的手动浅色或深色可直接指定标题栏颜色。[Microsoft DWM 背景材质文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)
+
+以下 PowerShell 代码从含 `mail-app.exe` 的发布目录运行，将 Maru 加入当前 Windows 用户的默认应用候选项。
+
+```powershell
+$maruExe = (Resolve-Path -LiteralPath '.\mail-app.exe').Path
+$maruClass = 'HKCU:\Software\Classes\Maru.Mailto'
+$maruCommand = Join-Path $maruClass 'shell\open\command'
+$maruIcon = Join-Path $maruClass 'DefaultIcon'
+$maruCaps = 'HKCU:\Software\Maru\Capabilities'
+$maruAssociations = Join-Path $maruCaps 'URLAssociations'
+$maruRegistered = 'HKCU:\Software\RegisteredApplications'
+
+New-Item -Path $maruCommand, $maruIcon, $maruAssociations, $maruRegistered -Force | Out-Null
+Set-Item -LiteralPath $maruClass -Value 'Maru 邮件链接'
+New-ItemProperty -LiteralPath $maruClass -Name 'URL Protocol' -Value '' -Force | Out-Null
+Set-Item -LiteralPath $maruCommand -Value ('"{0}" "%1"' -f $maruExe)
+Set-Item -LiteralPath $maruIcon -Value ('"{0}",0' -f $maruExe)
+New-ItemProperty -LiteralPath $maruCaps -Name 'ApplicationName' -Value 'Maru' -Force | Out-Null
+New-ItemProperty -LiteralPath $maruCaps -Name 'ApplicationDescription' -Value 'Maru 桌面邮箱' -Force | Out-Null
+New-ItemProperty -LiteralPath $maruAssociations -Name 'mailto' -Value 'Maru.Mailto' -Force | Out-Null
+New-ItemProperty -LiteralPath $maruRegistered -Name 'Maru' -Value 'Software\Maru\Capabilities' -Force | Out-Null
+```
+
+在 Windows「设置 → 应用 → 默认应用」查找 `MAILTO`，选择 Maru。可用 `Start-Process 'mailto:test@example.test?subject=Hello%20Maru&body=Line%201%0D%0ALine%202'` 测试。已有实例会接收该链接并恢复主窗口。普通草稿和链接草稿分别保存，可从「链接草稿」恢复未发送的内容。链接只预填写信字段，发送仍由用户确认。[RFC 6068](https://www.rfc-editor.org/rfc/rfc6068)
+
+## 万封邮件查询基准
+
+```powershell
+cargo test --release -p mail-core storage::benchmark::mailbox_10000 -- --ignored --exact --nocapture
+```
+
+测试写入临时的 SQLite 文件，使用实际列表、关键词搜索和会话聚合接口查询 80 条首屏记录。输出首轮、21 轮中位数和 p95。关键词搜索测量现有 SQLite LIKE 路径。

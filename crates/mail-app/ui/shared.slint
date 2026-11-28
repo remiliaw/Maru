@@ -1,27 +1,38 @@
 import { Palette } from "std-widgets.slint";
+export global AppStyle {
+    property <bool> dark: Palette.background.red < 128;
+    out property <color> secondary-text: dark ? #B3B3B3 : #505050;
+    out property <color> read-text: dark ? #D6D6D6 : #363636;
+    out property <color> selection: dark ? #30313A : #E9EBF0;
+    out property <brush> outline: Palette.foreground.with-alpha(0.16);
+    out property <brush> divider: Palette.foreground.with-alpha(0.11);
+    out property <color> danger: dark ? #FFABAA : #9C2626;
+}
+
 export component Caption inherits Text {
     font-size: 12px;
-    color: Palette.foreground;
-    opacity: 0.68;
+    color: AppStyle.secondary-text;
     overflow: elide;
 }
 
 export component Rule inherits Rectangle {
-    background: Palette.foreground.with-alpha(0.12);
+    background: AppStyle.divider;
 }
 
 export component Selectable inherits Rectangle {
     in property <bool> selected;
     in property <string> label;
+    in property <bool> enabled: true;
     callback activated();
-    border-radius: 5px;
-    background: selected ? Palette.accent-background.with-alpha(0.12)
+    border-radius: 4px;
+    background: selected ? AppStyle.selection
         : hit.has-hover ? Palette.foreground.with-alpha(0.05) : transparent;
     border-width: focus.has-focus ? 1px : 0px;
     border-color: Palette.accent-background;
     accessible-role: button;
     accessible-label: label;
-    accessible-action-default => { root.activated(); }
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.activated(); } }
     forward-focus: focus;
     if root.selected: Rectangle {
         x: 0px;
@@ -32,12 +43,12 @@ export component Selectable inherits Rectangle {
         background: Palette.accent-background;
     }
     @children
-    hit := TouchArea { clicked => { focus.focus(); root.activated(); } }
+    hit := TouchArea { enabled: root.enabled; clicked => { focus.focus(); root.activated(); } }
     focus := FocusScope {
         x: 0px;
         width: 0px; // Pointer input belongs to the TouchArea.
         key-pressed(event) => {
-            if event.text == Key.Return || event.text == Key.Space {
+            if root.enabled && (event.text == Key.Return || event.text == Key.Space) {
                 root.activated();
                 return accept;
             }

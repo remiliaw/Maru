@@ -22,8 +22,9 @@ use tokio::{
 use tokio_native_tls::{TlsConnector, native_tls};
 
 use crate::{
-    ServerConfig, ServiceError, TlsMode,
+    ServerConfig, ServiceError,
     credentials::{AuthMethod, CredentialService, CredentialStore, Secret},
+    providers::{SecurityMode, requires_imap_id_for_host},
     service_error::{network_error, validate_server},
 };
 
@@ -49,6 +50,7 @@ pub struct ImapFolder {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImapHeader {
+    pub thread: crate::mail_headers::ThreadHeaders,
     pub uid: u32,
     pub subject: Option<String>,
     pub from_address: Option<String>,
@@ -80,9 +82,10 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 
 enum Request {
     #[cfg(feature = "mail-services")]
-    Change(String, u32, u32, MessageChange, Reply<()>),
+    Change(String, Vec<u32>, u32, MessageChange, Reply<()>),
     Check(Reply<()>),
     Folders(Reply<Vec<ImapFolder>>),
+    SentCopy(String, Vec<u8>, Reply<()>),
     Recent {
         folder: String,
         limit: u32,
@@ -107,6 +110,7 @@ enum Request {
 pub(crate) enum MessageChange {
     Seen(bool),
     Delete { trash: Option<String> },
+    Archive { target: String },
 }
 
 /// Handles to a dedicated thread with its own Tokio runtime. The final handle
@@ -123,11 +127,11 @@ impl ImapClient {
     pub(crate) async fn change_message(
         &self,
         folder: String,
-        uid: u32,
+        uids: Vec<u32>,
         validity: u32,
         change: MessageChange,
     ) -> Result<()> {
-        self.request(|reply| Request::Change(folder, uid, validity, change, reply))
+        self.request(|reply| Request::Change(folder, uids, validity, change, reply))
             .await
     }
     pub fn spawn(
@@ -136,6 +140,25 @@ impl ImapClient {
         credentials: Arc<dyn CredentialStore>,
         auth: AuthMethod,
         deadline: Duration,
+    ) -> Result<Self> {
+        let requires_imap_id = requires_imap_id_for_host(&server.host);
+        Self::spawn_with_client_id(
+            server,
+            account_id,
+            credentials,
+            auth,
+            deadline,
+            requires_imap_id,
+        )
+    }
+
+    pub fn spawn_with_client_id(
+        server: ServerConfig,
+        account_id: String,
+        credentials: Arc<dyn CredentialStore>,
+        auth: AuthMethod,
+        deadline: Duration,
+        requires_imap_id: bool,
     ) -> Result<Self> {
         validate_server(&server, deadline)?;
         let tls = native_tls::TlsConnector::builder()
@@ -156,6 +179,7 @@ impl ImapClient {
             auth,
             deadline,
             tls: tls.into(),
+            requires_imap_id,
         };
         thread::Builder::new()
             .name("maru-imap".into())
@@ -174,6 +198,13 @@ impl ImapClient {
 
     pub async fn list_folders(&self) -> Result<Vec<ImapFolder>> {
         self.request(Request::Folders).await
+    }
+
+    /// Find the server's Sent folder and add the MIME only if its Message-ID
+    /// is absent. This also makes retries after interrupted APPEND safe.
+    pub async fn save_sent_copy(&self, message_id: String, mime: Vec<u8>) -> Result<()> {
+        self.request(|reply| Request::SentCopy(message_id, mime, reply))
+            .await
     }
 
     /// Fetches at most `limit` headers, newest mailbox sequence first.
@@ -250,6 +281,7 @@ struct Worker {
     auth: AuthMethod,
     deadline: Duration,
     tls: TlsConnector,
+    requires_imap_id: bool,
 }
 
 type TlsSession = Session<tokio_native_tls::TlsStream<TcpStream>>;
@@ -259,9 +291,9 @@ impl Worker {
         while let Some(request) = requests.recv().await {
             match request {
                 #[cfg(feature = "mail-services")]
-                Request::Change(folder, uid, validity, change, reply) => {
+                Request::Change(folder, uids, validity, change, reply) => {
                     self.handle(reply, async |session| {
-                        change_message(session, &folder, uid, validity, change).await
+                        change_message(session, &folder, &uids, validity, change).await
                     })
                     .await
                 }
@@ -277,6 +309,21 @@ impl Worker {
                 Request::Folders(reply) => {
                     self.handle(reply, async |session| folders(session).await)
                         .await
+                }
+                Request::SentCopy(message_id, mime, reply) => {
+                    self.handle_with_deadline(
+                        reply,
+                        self.deadline.max(Duration::from_secs(90)),
+                        async |session| {
+                            let sent = folders(session)
+                                .await?
+                                .into_iter()
+                                .find(|folder| folder.selectable && folder.kind == FolderKind::Sent)
+                                .ok_or(ServiceError::SentFolderUnavailable)?;
+                            append_if_absent(session, &sent.remote_name, &message_id, &mime).await
+                        },
+                    )
+                    .await
                 }
                 Request::Recent {
                     folder,
@@ -343,9 +390,14 @@ impl Worker {
         deadline: Duration,
     ) -> Result<T> {
         let secret = self
-            .credentials
-            .get(&self.account_id, CredentialService::Imap)?
-            .ok_or(ServiceError::MissingCredential)?;
+            .auth
+            .secret(
+                &self.account_id,
+                CredentialService::Imap,
+                &self.server,
+                self.credentials.clone(),
+            )
+            .await?;
         let (result, mut session) = timeout(deadline, async {
             let mut session = timeout(self.deadline, self.connect(&secret))
                 .await
@@ -369,7 +421,7 @@ impl Worker {
         let mut tcp = TcpStream::connect((server.host.as_str(), server.port))
             .await
             .map_err(|error| network_error(&error))?;
-        if server.tls == TlsMode::StartTlsRequired {
+        if server.tls == SecurityMode::StartTls {
             let mut clear = Client::new(tcp);
             read_greeting(&mut clear).await?;
             clear
@@ -385,27 +437,36 @@ impl Worker {
             .await
             .map_err(|_| ServiceError::Tls)?;
         let mut client = Client::new(tls);
-        if server.tls == TlsMode::Implicit {
+        if server.tls == SecurityMode::Tls {
             read_greeting(&mut client).await?;
         }
-        let mut session = match self.auth {
-            AuthMethod::Password => client.login(&server.username, secret).await,
-            AuthMethod::Xoauth2 => {
-                client
-                    .authenticate(
-                        "XOAUTH2",
-                        OAuthChallenge(Some(format!(
-                            "user={}\x01auth=Bearer {secret}\x01\x01",
-                            server.username
-                        ))),
-                    )
-                    .await
-            }
-        }
-        .map_err(|(error, _)| map_imap(error, Phase::Auth))?;
-        identify_client(&mut session, &server.host).await?;
+        let mut session =
+            authenticate_session(client, &self.auth, &server.username, secret).await?;
+        identify_client(&mut session, self.requires_imap_id).await?;
         Ok(session)
     }
+}
+
+async fn authenticate_session<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    client: Client<T>,
+    auth: &AuthMethod,
+    username: &str,
+    secret: &str,
+) -> Result<Session<T>> {
+    if auth.is_password() {
+        client.login(username, secret).await
+    } else {
+        client
+            .authenticate(
+                "XOAUTH2",
+                OAuthChallenge(Some(format!(
+                    "user={}\x01auth=Bearer {secret}\x01\x01",
+                    username
+                ))),
+            )
+            .await
+    }
+    .map_err(|(error, _)| auth.auth_error(map_imap(error, Phase::Auth)))
 }
 
 struct OAuthChallenge(Option<String>);
@@ -475,13 +536,11 @@ fn validate_folder(folder: &str) -> Result<()> {
 
 async fn identify_client<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     session: &mut Session<T>,
-    host: &str,
+    required: bool,
 ) -> Result<()> {
-    // NetEase requests a client ID after login, before the first mailbox command.
-    if ["imap.163.com", "imap.126.com", "imap.yeah.net"]
-        .iter()
-        .any(|domain| host.trim_end_matches('.').eq_ignore_ascii_case(domain))
-    {
+    if required {
+        // async-imap 0.12's id() drops the tagged result. Check it so that a
+        // rejection fails the connection test before the first mailbox command.
         const ID: &str = concat!(
             "ID (\"name\" \"Maru\" \"version\" \"",
             env!("CARGO_PKG_VERSION"),
@@ -672,6 +731,16 @@ fn parse_header(parser: &MessageParser, attrs: &[AttributeValue<'_>]) -> Option<
         }
     }
     Some(ImapHeader {
+        thread: message
+            .as_ref()
+            .map(|m| {
+                crate::mail_headers::ThreadHeaders::new(
+                    m.message_id(),
+                    m.in_reply_to(),
+                    m.references(),
+                )
+            })
+            .unwrap_or_default(),
         uid,
         subject: message
             .as_ref()
@@ -812,14 +881,56 @@ fn quoted_folder(folder: &str) -> String {
     format!("\"{}\"", folder.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+async fn append_if_absent<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut Session<T>,
+    folder: &str,
+    message_id: &str,
+    mime: &[u8],
+) -> Result<()> {
+    if !message_id.starts_with('<')
+        || !message_id.ends_with('>')
+        || !message_id.contains('@')
+        || message_id.chars().any(char::is_control)
+    {
+        return Err(ServiceError::InvalidMessage);
+    }
+    select_mailbox(session, folder, false).await?;
+    let mut search_result = None;
+    run_tagged(
+        session,
+        &format!("UID SEARCH HEADER Message-ID {}", quoted_folder(message_id)),
+        |response| {
+            if let Response::MailboxData(MailboxDatum::Search(uids)) = response {
+                search_result = Some(!uids.is_empty());
+            }
+        },
+    )
+    .await?;
+    if !search_result.ok_or(ServiceError::Protocol)? {
+        session
+            .append(folder, Some("(\\Seen)"), None, mime)
+            .await
+            .map_err(|error| map_imap(error, Phase::Command))?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "mail-services")]
 async fn change_message<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     session: &mut Session<T>,
     folder: &str,
-    uid: u32,
+    uids: &[u32],
     validity: u32,
     change: MessageChange,
 ) -> Result<()> {
+    if uids.is_empty() || uids.contains(&0) {
+        return Err(ServiceError::InvalidMailbox);
+    }
+    let uid = uids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let mailbox = select_mailbox(session, folder, true).await?;
     if mailbox.validity != Some(validity) {
         return Err(ServiceError::MailboxChanged);
@@ -834,7 +945,17 @@ async fn change_message<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Se
             )
             .await
         }
-        MessageChange::Delete { trash } => {
+        change => {
+            let trash = match change {
+                MessageChange::Delete { trash } => trash,
+                MessageChange::Archive { target } => {
+                    if target == folder {
+                        return Ok(());
+                    }
+                    Some(target)
+                }
+                MessageChange::Seen(_) => return Err(ServiceError::InvalidMailbox),
+            };
             let mut move_supported = false;
             let mut uidplus = false;
             run_tagged(session, "CAPABILITY", |response| {
@@ -899,12 +1020,15 @@ async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send
             flags: vec![],
         });
     };
-    let mut headers = Vec::new();
+    const MAX_HEADERS: usize = 2000;
+    let mut headers = BTreeMap::new();
     let mut flags = Vec::new();
+    // Bound pending header and flag allocations even after a long offline interval.
+    let target = upper.map(|uid| uid.min(last.saturating_add(MAX_HEADERS as u32)));
     if let Some(first) = last.checked_add(1)
-        && first <= upper.unwrap_or(u32::MAX)
+        && first <= target.unwrap_or(u32::MAX)
     {
-        let end = upper.unwrap_or(u32::MAX);
+        let end = target.unwrap_or(u32::MAX);
         let command = format!("UID FETCH {first}:{end} (UID FLAGS INTERNALDATE BODY.PEEK[HEADER])");
         let parser = MessageParser::default();
         run_tagged(session, &command, |response| {
@@ -912,7 +1036,10 @@ async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send
                 && let Some(header) = parse_header(&parser, attrs)
                 && (first..=end).contains(&header.uid)
             {
-                headers.push(header);
+                headers.insert(header.uid, header);
+                if headers.len() > MAX_HEADERS {
+                    headers.pop_last();
+                }
             }
         })
         .await?;
@@ -949,17 +1076,13 @@ async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send
         )
         .await?;
     }
-    let high_uid = last.max(upper.unwrap_or_default()).max(
-        headers
-            .iter()
-            .map(|header| header.uid)
-            .max()
-            .unwrap_or_default(),
-    );
+    let high_uid = last
+        .max(target.unwrap_or_default())
+        .max(headers.last_key_value().map_or(0, |(&uid, _)| uid));
     Ok(FolderDelta {
         validity,
         high_uid,
-        headers,
+        headers: headers.into_values().collect(),
         flags,
     })
 }
@@ -1012,6 +1135,42 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn xoauth2_continuation_sends_bearer_and_acknowledges_error() {
+        let value = format!("{:?}", std::time::SystemTime::now());
+        let (client, server) = tokio::io::duplex(2048);
+        let wire = async {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            let tag = line.split_whitespace().next().unwrap().to_owned();
+            assert!(line.ends_with(" AUTHENTICATE XOAUTH2\r\n"));
+            server.write_all(b"+ \r\n").await.unwrap();
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(line.trim_end())
+                .unwrap();
+            assert_eq!(
+                bytes,
+                format!("user=user\x01auth=Bearer {value}\x01\x01").as_bytes()
+            );
+            server.write_all(b"+ e30=\r\n").await.unwrap();
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "\r\n");
+            server
+                .write_all(format!("{tag} NO denied\r\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            authenticate_session(Client::new(client), &AuthMethod::Xoauth2, "user", &value),
+            wire
+        );
+        assert!(matches!(result, Err(ServiceError::Authentication)));
+    }
 
     #[test]
     fn classifies_errors_by_imap_phase() {
@@ -1098,7 +1257,7 @@ mod tests {
                     host: address.ip().to_string(),
                     port: address.port(),
                     username: "local".into(),
-                    tls: TlsMode::StartTlsRequired,
+                    tls: SecurityMode::StartTls,
                 },
                 "local".into(),
                 store,
@@ -1140,6 +1299,115 @@ mod tests {
     }
 
     #[test]
+    fn appends_exact_mime_once_when_the_sent_message_id_is_missing() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            timeout(Duration::from_secs(5), async {
+                const ID: &str = "<fixture@example.test>";
+                const MIME: &[u8] = b"Message-ID: <fixture@example.test>\r\n\r\nFixture\r\n";
+                let (client, server) = tokio::io::duplex(4096);
+                let mock = tokio::spawn(async {
+                    use tokio::io::AsyncReadExt;
+                    let mut socket = BufReader::new(server);
+                    socket.write_all(b"* OK ready\r\n").await.unwrap();
+                    let (tag, command) = read_command(&mut socket).await;
+                    assert!(command.starts_with("LOGIN "));
+                    socket
+                        .write_all(format!("{tag} OK login\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    for exists in [false, true] {
+                        let (tag, command) = read_command(&mut socket).await;
+                        assert_eq!(command, "EXAMINE \"Sent\"");
+                        socket
+                            .write_all(
+                                format!("* 1 EXISTS\r\n{tag} OK [READ-ONLY] selected\r\n")
+                                    .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        let (tag, command) = read_command(&mut socket).await;
+                        assert_eq!(command, format!("UID SEARCH HEADER Message-ID \"{ID}\""));
+                        let search = if exists { "* SEARCH 7" } else { "* SEARCH" };
+                        socket
+                            .write_all(format!("{search}\r\n{tag} OK search\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                        if !exists {
+                            let (tag, command) = read_command(&mut socket).await;
+                            assert_eq!(
+                                command,
+                                format!("APPEND \"Sent\" (\\Seen) {{{}}}", MIME.len())
+                            );
+                            socket.write_all(b"+ send literal\r\n").await.unwrap();
+                            let mut data = vec![0; MIME.len() + 2];
+                            socket.read_exact(&mut data).await.unwrap();
+                            assert_eq!(&data[..MIME.len()], MIME);
+                            assert_eq!(&data[MIME.len()..], b"\r\n");
+                            socket
+                                .write_all(format!("{tag} OK appended\r\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    assert_eq!(read_command(&mut socket).await.1, "NOOP");
+                });
+                let mut client = Client::new(client);
+                read_greeting(&mut client).await.unwrap();
+                let credential = format!("{:?}", std::time::SystemTime::now());
+                let mut session = client.login("local", credential).await.unwrap();
+                append_if_absent(&mut session, "Sent", ID, MIME)
+                    .await
+                    .unwrap();
+                append_if_absent(&mut session, "Sent", ID, MIME)
+                    .await
+                    .unwrap();
+                let _ = session.noop().await;
+                mock.await.unwrap();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_rejected_client_id_fails_before_the_first_mailbox_command() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            timeout(Duration::from_secs(5), async {
+                let (client, server) = tokio::io::duplex(1024);
+                let mock = tokio::spawn(async move {
+                    let mut socket = BufReader::new(server);
+                    socket.write_all(b"* OK Ready\r\n").await.unwrap();
+                    let (tag, command) = read_command(&mut socket).await;
+                    assert!(command.starts_with("LOGIN "));
+                    socket
+                        .write_all(format!("{tag} OK done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    let (tag, command) = read_command(&mut socket).await;
+                    assert!(command.starts_with("ID (\"name\" \"Maru\" \"version\" "));
+                    socket
+                        .write_all(format!("{tag} NO ID refused\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                });
+                let mut client = Client::new(client);
+                read_greeting(&mut client).await.unwrap();
+                let credential = format!("{:?}", std::time::SystemTime::now());
+                let mut session = client.login("local", credential).await.unwrap();
+                assert_eq!(
+                    identify_client(&mut session, true).await,
+                    Err(ServiceError::Rejected)
+                );
+                mock.await.unwrap();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn lists_special_use_and_fetches_headers_and_raw_by_uid() {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -1150,8 +1418,8 @@ mod tests {
                 read_greeting(&mut client).await.unwrap();
                 let credential = format!("{:?}", std::time::SystemTime::now());
                 let mut session = client.login("local", credential).await.unwrap();
-                identify_client(&mut session, "localhost").await.unwrap();
-                identify_client(&mut session, "IMAP.163.COM").await.unwrap();
+                identify_client(&mut session, false).await.unwrap();
+                identify_client(&mut session, true).await.unwrap();
                 let got = folders(&mut session).await.unwrap();
                 assert_eq!(got.len(), 2);
                 assert_eq!(got[0].kind, FolderKind::Sent);
@@ -1240,6 +1508,87 @@ mod tests {
                 mock.await.unwrap();
             }).await.unwrap();
         });
+    }
+
+    #[cfg(feature = "mail-services")]
+    #[tokio::test]
+    async fn batch_uid_sets_store_move_and_delete_only_target_uids() {
+        let (client, server) = tokio::io::duplex(4096);
+        let synthetic = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string();
+        let login = format!("LOGIN \"demo\" \"{synthetic}\"");
+        let replies = async {
+            let mut socket = BufReader::new(server);
+            socket.write_all(b"* OK ready\r\n").await.unwrap();
+            for (expected, data) in [
+                (login.as_str(), ""),
+                (
+                    "SELECT \"INBOX\"",
+                    "* 5 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n",
+                ),
+                ("UID STORE 2,5 +FLAGS.SILENT (\\Seen)", ""),
+                (
+                    "SELECT \"INBOX\"",
+                    "* 5 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n",
+                ),
+                ("CAPABILITY", "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n"),
+                ("UID MOVE 2,5 \"Archive\"", ""),
+                (
+                    "SELECT \"Trash\"",
+                    "* 5 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n",
+                ),
+                ("CAPABILITY", "* CAPABILITY IMAP4rev1 UIDPLUS\r\n"),
+                ("UID STORE 2,5 +FLAGS.SILENT (\\Deleted)", ""),
+                ("UID EXPUNGE 2,5", ""),
+            ] {
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                assert_eq!(command, expected);
+                socket
+                    .write_all(format!("{data}{tag} OK done\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let actions = async {
+            let mut client = Client::new(client);
+            read_greeting(&mut client).await.unwrap();
+            let mut session = client.login("demo", &synthetic).await.unwrap();
+            change_message(&mut session, "INBOX", &[2, 5], 7, MessageChange::Seen(true))
+                .await
+                .unwrap();
+            change_message(
+                &mut session,
+                "INBOX",
+                &[2, 5],
+                7,
+                MessageChange::Archive {
+                    target: "Archive".into(),
+                },
+            )
+            .await
+            .unwrap();
+            change_message(
+                &mut session,
+                "Trash",
+                &[2, 5],
+                7,
+                MessageChange::Delete {
+                    trash: Some("Trash".into()),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(actions, replies);
+        })
+        .await
+        .unwrap();
     }
 
     async fn serve_imap(mut socket: BufReader<DuplexStream>) {

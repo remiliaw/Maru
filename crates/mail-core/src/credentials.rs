@@ -6,14 +6,19 @@ use thiserror::Error;
 pub enum CredentialService {
     Imap,
     Smtp,
+    OAuth,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum AuthMethod {
     /// A password or provider-issued application password.
     Password,
     /// An access token supplied and refreshed by the caller.
     Xoauth2,
+    #[cfg(feature = "mail-services")]
+    ManagedOAuth(std::sync::Arc<crate::oauth::OAuthAccount>),
+    #[cfg(feature = "mail-services")]
+    UnconfiguredOAuth,
 }
 
 #[derive(Clone)]
@@ -131,6 +136,7 @@ mod platform {
         let service = match service {
             CredentialService::Imap => "Maru.Mail.IMAP",
             CredentialService::Smtp => "Maru.Mail.SMTP",
+            CredentialService::OAuth => "Maru.Mail.OAuth",
         };
         keyring::Entry::new(service, account_id).map_err(map_error)
     }
@@ -196,6 +202,44 @@ mod platform {
             map_error(keyring::Error::BadEncoding(vec![0xff])),
             CredentialError::Invalid,
         );
+    }
+}
+
+impl AuthMethod {
+    pub(crate) fn auth_error(&self, error: crate::ServiceError) -> crate::ServiceError {
+        #[cfg(feature = "mail-services")]
+        if let Self::ManagedOAuth(oauth) = self
+            && error == crate::ServiceError::Authentication
+        {
+            return oauth.reauthorize();
+        }
+        error
+    }
+
+    pub(crate) fn is_password(&self) -> bool {
+        matches!(self, Self::Password)
+    }
+
+    pub(crate) async fn secret(
+        &self,
+        account: &str,
+        service: CredentialService,
+        _server: &crate::ServerConfig,
+        store: std::sync::Arc<dyn CredentialStore>,
+    ) -> Result<Secret, crate::ServiceError> {
+        #[cfg(feature = "mail-services")]
+        if let Self::ManagedOAuth(oauth) = self {
+            return oauth.protocol_token(account, service, _server).await;
+        }
+        #[cfg(feature = "mail-services")]
+        if matches!(self, Self::UnconfiguredOAuth) {
+            return Err(crate::ServiceError::OAuthConfiguration);
+        }
+        let account = account.to_owned();
+        tokio::task::spawn_blocking(move || store.get(&account, service))
+            .await
+            .map_err(|_| crate::ServiceError::WorkerUnavailable)??
+            .ok_or(crate::ServiceError::MissingCredential)
     }
 }
 

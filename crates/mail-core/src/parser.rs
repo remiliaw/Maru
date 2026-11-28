@@ -1,4 +1,7 @@
 //! MIME decoding and native/browser views of untrusted mail.
+mod media;
+pub use media::{InlineImage, MailLink, mail_links, web_url};
+
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -22,7 +25,7 @@ pub enum ParseError {
     Io(#[from] io::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ParsedAttachment {
     /// Decoded display name. Never use it directly as a filesystem path.
     pub filename: Option<String>,
@@ -40,6 +43,11 @@ pub struct ParsedMail {
     pub recipients: String,
     pub reply_address: Option<String>,
     pub message_id: Option<String>,
+    pub thread: crate::mail_headers::ThreadHeaders,
+    pub to_addresses: Vec<String>,
+    pub cc_addresses: Vec<String>,
+    pub inline_images: Vec<InlineImage>,
+    pub legacy_cache: bool,
     pub plain_text: Option<String>,
     /// Decoded but untrusted. Use the export API to create a browser document.
     pub html: Option<String>,
@@ -53,11 +61,18 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, ParseError> {
         .parse(raw)
         .ok_or(ParseError::InvalidMessage)?;
     let from = message.from().and_then(|list| list.first());
-    let recipients = [message.to(), message.cc()]
-        .into_iter()
-        .flatten()
-        .flat_map(|list| list.mailboxes())
-        .filter_map(|mailbox| mailbox.address().map(str::to_owned))
+    let addresses = |list: Option<mail_parser::AddressList<'_>>| {
+        list.into_iter()
+            .flat_map(|list| list.mailboxes())
+            .filter_map(|mailbox| mailbox.address().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let to_addresses = addresses(message.to());
+    let cc_addresses = addresses(message.cc());
+    let recipients = to_addresses
+        .iter()
+        .chain(&cc_addresses)
+        .map(String::as_str)
         .collect::<Vec<_>>()
         .join("、");
     let body = |kind: PartKind<'_>| {
@@ -99,6 +114,7 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, ParseError> {
             content_index: part.id(),
         })
         .collect();
+    let inline_images = media::inline_images(&message, html.as_deref());
     Ok(ParsedMail {
         subject: message.subject().map(str::to_owned),
         sender_name: from
@@ -115,6 +131,15 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, ParseError> {
             .and_then(|list| list.first())
             .and_then(|mailbox| mailbox.address().map(str::to_owned)),
         message_id: message.message_id().map(str::to_owned),
+        thread: crate::mail_headers::ThreadHeaders::new(
+            message.message_id(),
+            message.in_reply_to(),
+            message.references(),
+        ),
+        to_addresses,
+        cc_addresses,
+        inline_images,
+        legacy_cache: false,
         plain_text,
         has_rich_html: html.is_some(),
         html,
@@ -388,13 +413,46 @@ impl HtmlExports {
             "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';{images}\"><title>Maru Mail</title><style>body{{max-width:72ch;margin:2rem auto;padding:0 1rem;font:1rem/1.6 system-ui;overflow-wrap:anywhere}}img{{max-width:100%;height:auto}}blockquote{{border-inline-start:3px solid #888;margin-inline:0;padding-inline:1rem}}pre{{white-space:pre-wrap}}</style></head><body>{html}</body></html>"
         )?;
         file.flush()?;
+        Ok(self.retain(file))
+    }
+
+    fn retain(&mut self, file: NamedTempFile) -> PathBuf {
         let path = file.path().to_owned();
         const RETAINED_EXPORTS: usize = 12;
         if self.files.len() == RETAINED_EXPORTS {
             self.files.pop_front();
         }
         self.files.push_back(file);
-        Ok(path)
+        path
+    }
+
+    pub fn export_inline_image_to_temp(
+        &mut self,
+        thumbnail: &InlineImage,
+    ) -> Result<PathBuf, ParseError> {
+        use image::ImageEncoder as _;
+        if !thumbnail.is_valid() {
+            return Err(ParseError::InvalidMessage);
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("maru-inline-")
+            .suffix(".png")
+            .tempfile()?;
+        image::codecs::png::PngEncoder::new(&mut file)
+            .write_image(
+                &thumbnail.rgba,
+                thumbnail.width,
+                thumbnail.height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .map_err(io::Error::other)?;
+        file.flush()?;
+        Ok(self.retain(file))
+    }
+
+    pub fn open_image(&mut self, thumbnail: &InlineImage) -> Result<(), ParseError> {
+        open::that_detached(self.export_inline_image_to_temp(thumbnail)?)?;
+        Ok(())
     }
 
     pub fn open_in_browser(

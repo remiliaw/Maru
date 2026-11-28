@@ -12,6 +12,10 @@ pub enum ServiceError {
     Credential(#[from] CredentialError),
     #[error("未保存服务凭据")]
     MissingCredential,
+    #[error("需要重新授权邮箱账号")]
+    ReauthorizationRequired,
+    #[error("请配置邮箱服务商的 OAuth2 Client ID")]
+    OAuthConfiguration,
     #[error("无效的服务器、端口、用户名或超时配置")]
     InvalidServer,
     #[error("凭据格式无效")]
@@ -48,6 +52,10 @@ pub enum ServiceError {
     MailboxChanged,
     #[error("服务器不支持按 UID 安全删除")]
     SafeDeleteUnavailable,
+    #[error("服务器没有可用的已发送文件夹")]
+    SentFolderUnavailable,
+    #[error("服务器没有可用的归档文件夹")]
+    ArchiveFolderUnavailable,
     #[error("后台 Worker 无法启动或已退出")]
     WorkerUnavailable,
 }

@@ -1,23 +1,77 @@
-import { Palette } from "std-widgets.slint";
+import { Button, Palette, TextEdit } from "std-widgets.slint";
 import { Rule } from "shared.slint";
 import { Navigation } from "navigation.slint";
 import { MailList } from "mail-list.slint";
 import { Reader } from "reader.slint";
-import { AccountDialog, ComposeDialog, DeleteDialog } from "dialogs.slint";
-import { AccountForm, DraftForm, FolderRow, MailRow, AttachmentRow, Reading } from "types.slint";
-export { AccountForm, DraftForm, FolderRow, MailRow, AttachmentRow, Reading }
+import { Sheet, Overlay, AccountDialog, ComposeDialog, DeleteDialog, OutboxDialog } from "dialogs.slint";
+import { AccountForm, AccountRow, HistoryRow, InlineRow, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading } from "types.slint";
+export { AccountForm, AccountRow, HistoryRow, InlineRow, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading }
+
+export component MaruTray inherits SystemTrayIcon {
+    in property <image> tray-image;
+    icon: root.tray-image;
+    title: "Maru";
+    tooltip: "Maru 邮箱";
+    callback open();
+    callback sync();
+    callback exit();
+    clicked => { root.open(); }
+    Menu {
+        MenuItem { title: "打开主窗口"; activated => { root.open(); } }
+        MenuItem { title: "立即同步"; activated => { root.sync(); } }
+        MenuItem { title: "退出程序"; activated => { root.exit(); } }
+    }
+}
 
 export component AppWindow inherits Window {
     title: "Maru 邮箱";
     preferred-width: 1160px; preferred-height: 700px;
     min-width: 970px; min-height: 545px;
     background: Palette.background;
+    out property <color> theme-background: Palette.background;
+    out property <bool> explicit-theme: Palette.color-scheme != ColorScheme.unknown;
+    callback native-theme-changed();
+    changed theme-background => { root.native-theme-changed(); }
+    changed explicit-theme => { root.native-theme-changed(); }
     default-font-size: 14px;
 
     in property <[FolderRow]> folders;
     in property <[MailRow]> messages;
+    in property <[HistoryRow]> history;
+    in property <[InlineRow]> inline-images;
+    in property <[LinkRow]> links;
+    in property <bool> history-more;
+    in property <bool> multi-select;
+    in property <int> selection-count;
+    in property <string> link-host;
+    in property <string> link-url;
+    callback thread-view(bool);
+    callback history-open(string);
+    callback history-page(int);
+    in property <bool> history-back;
+    callback compose-reply(string, int);
+    callback inline-open(string, string);
+    callback inspect-link(string, int);
+    callback open-link();
+    callback multi-select-changed(bool);
+    callback toggle-selection(string);
+    callback batch-mail(int);
     in property <[AttachmentRow]> attachments;
     in property <string> account;
+    in property <bool> configured;
+    in property <[AccountRow]> account-rows;
+    in property <[string]> sender-names;
+    in property <int> sender-index;
+    in property <string> selected-account;
+    in property <bool> account-editing;
+    in property <bool> account-managed;
+    in-out property <bool> authorizing;
+    in property <bool> auth-exchanging;
+    callback account-view(string);
+    callback account-settings(bool);
+    callback remove-account();
+    callback authorize-account(AccountForm);
+    callback cancel-authorization();
     in property <string> folder-id;
     in property <string> folder-name;
     in property <bool> more;
@@ -32,7 +86,10 @@ export component AppWindow inherits Window {
     in property <bool> delete-permanent: true;
 
     in-out property <int> modal;
+    callback modal-changed(int);
+    callback link-draft();
     in property <AccountForm> account-form;
+    in property <[string]> provider-names;
     in-out property <bool> account-busy;
     in-out property <bool> account-valid;
     in-out property <string> account-notice;
@@ -42,6 +99,8 @@ export component AppWindow inherits Window {
     in property <[AttachmentRow]> draft-attachments;
     in property <string> attachment-total;
     in property <bool> file-busy;
+    in property <bool> keep-in-tray;
+    in property <[OutboxRow]> outbox-rows;
 
     callback choose-folder(string);
     callback filter-mail(string, bool);
@@ -55,22 +114,22 @@ export component AppWindow inherits Window {
     callback show-html(string);
     callback verify-account(AccountForm, string);
     callback save-account(AccountForm, string);
+    callback update-provider(AccountForm, bool) -> AccountForm;
     callback draft-changed(DraftForm);
     callback send-mail(DraftForm);
     callback save-attachment(string, string);
     callback choose-attachments;
     callback remove-attachment(int);
-    in property <bool> command-scope: root.modal == 0 && root.account != "" && !root.file-busy;
+    callback discard-draft;
+    callback show-outbox;
+    callback retry-delivery(string, bool);
+    callback keep-in-tray-changed(bool);
+    in property <bool> command-scope: root.modal == 0 && root.configured && !root.file-busy;
 
-    function show-account() {
-        root.account-notice = "";
-        root.account-valid = false;
-        root.modal = 1;
-    }
 
     forward-focus: shortcuts;
     init => { shortcuts.focus(); }
-    changed modal => { if root.modal == 0 { shortcuts.focus(); } }
+    changed modal => { root.modal-changed(root.modal); if root.modal == 0 { shortcuts.focus(); } }
     shortcuts := FocusScope {
         KeyBinding { keys: @keys(Control + N); enabled: root.command-scope; activated => { root.compose(); } }
         KeyBinding {
@@ -80,20 +139,31 @@ export component AppWindow inherits Window {
         KeyBinding { keys: @keys(Control + F); enabled: root.command-scope; activated => { list.focus-search(); } }
         KeyBinding { keys: @keys(F5); enabled: root.command-scope; activated => { root.sync-mail(); } }
     HorizontalLayout {
+        x: 0px; y: 0px; width: root.width; height: root.height;
         spacing: 0px;
         Navigation {
-            width: 200px; folders: root.folders; account: root.account;
-            selected: root.folder-id; status: root.status; syncing: root.syncing;
+            width: 208px; outbox-open: root.modal == 4; accounts: root.account-rows; selected-account: root.selected-account;
+            account-view(id) => { root.account-view(id); }
+            add-account => { root.account-settings(true); } folders: root.folders; account: root.account;
+            selected: root.folder-id; status: root.status; syncing: root.syncing; keep-in-tray: root.keep-in-tray;
             interactive: root.modal == 0;
             choose(id) => { root.choose-folder(id); }
             compose => { root.compose(); }
-            settings => { root.show-account(); }
+            link-draft => { root.link-draft(); }
+            settings => { root.account-settings(false); }
             sync => { root.sync-mail(); }
+            outbox => { root.show-outbox(); }
+            tray-changed(enabled) => { root.keep-in-tray-changed(enabled); }
         }
         Rule { width: 1px; }
         list := MailList {
-            width: 320px; messages: root.messages; selected: root.reading.id;
-            folder: root.folder-name; interactive: root.modal == 0; configured: root.account != ""; more: root.more; back: root.back;
+            width: clamp(320px, root.width * 0.275, 376px); messages: root.messages;
+            multi-select: root.multi-select; selection-count: root.selection-count; mutating: root.mutating;
+            thread-view(grouped) => { root.thread-view(grouped); }
+            multi-select-changed(enabled) => { root.multi-select-changed(enabled); }
+            toggle-selection(id) => { root.toggle-selection(id); }
+            batch(action) => { root.batch-mail(action); } selected: root.reading.id;
+            folder: root.folder-name; interactive: root.modal == 0; configured: root.configured; more: root.more; back: root.back;
             search(query, unread) => { root.filter-mail(query, unread); }
             open(id) => { root.select-mail(id); }
             page(direction) => { root.mail-page(direction); }
@@ -101,10 +171,17 @@ export component AppWindow inherits Window {
         Rule { width: 1px; }
         Reader {
             horizontal-stretch: 1;
-            mail: root.reading; attachments: root.attachments; configured: root.account != ""; interactive: root.modal == 0;
+            mail: root.reading; attachments: root.attachments; configured: root.configured; interactive: root.modal == 0;
             loading: root.loading; unread: root.unread; error: root.read-error; mutating: root.mutating;
             file-busy: root.file-busy;
-            setup => { root.show-account(); }
+            history: root.history; inline-images: root.inline-images; links: root.links; history-more: root.history-more; history-back: root.history-back;
+            history-open(id) => { root.history-open(id); }
+            history-page(direction) => { root.history-page(direction); }
+            reply-all => { root.compose-reply(root.reading.id, 1); }
+            forward => { root.compose-reply(root.reading.id, 2); }
+            inline-open(part) => { root.inline-open(root.reading.id, part); }
+            inspect-link(index) => { root.inspect-link(root.reading.id, index); }
+            setup => { root.account-settings(false); }
             reply => { root.reply-mail(root.reading.id); }
             set-read => { root.mark-mail(root.reading.id, root.unread); }
             delete => { root.modal = 3; }
@@ -116,12 +193,18 @@ export component AppWindow inherits Window {
 
     if root.modal == 1: AccountDialog {
         form: root.account-form; busy: root.account-busy; valid: root.account-valid; notice: root.account-notice;
+        provider-names: root.provider-names; editing: root.account-editing; managed: root.account-managed; authorizing: root.authorizing; auth-exchanging: root.auth-exchanging;
+        authorize(form) => { root.authorizing = true; root.account-busy = true; root.authorize-account(form); }
+        cancel-authorization => { root.cancel-authorization(); }
+        remove => { root.account-busy = true; root.remove-account(); }
+        update-provider(form, selection-changed) => { return root.update-provider(form, selection-changed); }
         cancel => { root.modal = 0; }
         edited => { root.account-valid = false; root.account-notice = ""; }
         verify(form, secret) => { root.account-busy = true; root.verify-account(form, secret); }
         save(form, secret) => { root.account-busy = true; root.save-account(form, secret); }
     }
     if root.modal == 2: ComposeDialog {
+        accounts: root.account-rows; sender-names: root.sender-names; sender-index: root.sender-index;
         draft: root.draft; busy: root.sending; notice: root.send-notice;
         attachments: root.draft-attachments; attachment-total: root.attachment-total; file-busy: root.file-busy;
         cancel(value) => { root.draft-changed(value); root.modal = 0; }
@@ -129,10 +212,33 @@ export component AppWindow inherits Window {
         send(value) => { root.sending = true; root.send-mail(value); }
         add-files => { root.choose-attachments(); }
         remove-file(index) => { root.remove-attachment(index); }
+        discard => { root.discard-draft(); }
     }
     if root.modal == 3: DeleteDialog {
         permanent: root.delete-permanent;
         cancel => { root.modal = 0; }
         confirm => { root.modal = 0; root.delete-mail(root.reading.id); }
+    }
+    if root.modal == 4: OutboxDialog {
+        rows: root.outbox-rows;
+        close => { root.modal = 0; }
+        retry(id, confirmed) => { root.retry-delivery(id, confirmed); }
+    }
+    if root.modal == 5: Overlay {
+        Sheet {
+            width: min(540px, parent.width - 44px); height: 335px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            VerticalLayout {
+                padding: 20px; spacing: 10px;
+                Text { text: "打开邮件链接"; font-size: 22px; font-weight: 650; }
+                TextEdit { text: root.link-host; read-only: true; wrap: char-wrap; height: 103px; }
+                TextEdit { text: root.link-url; read-only: true; wrap: char-wrap; vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: end; spacing: 8px;
+                    Button { text: "在系统浏览器打开"; primary: true; clicked => { root.modal = 0; root.open-link(); } }
+                    Button { text: "取消"; clicked => { root.modal = 0; } }
+                }
+            }
+        }
     }
 }

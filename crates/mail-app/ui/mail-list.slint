@@ -1,5 +1,5 @@
-import { Button, LineEdit, ListView } from "std-widgets.slint";
-import { Caption, Rule, Selectable } from "shared.slint";
+import { Button, LineEdit, ListView, Palette } from "std-widgets.slint";
+import { AppStyle, Caption, Rule, Selectable } from "shared.slint";
 import { MailRow } from "types.slint";
 
 export component MailList inherits Rectangle {
@@ -10,22 +10,53 @@ export component MailList inherits Rectangle {
     in property <bool> configured;
     in property <bool> more;
     in property <bool> back;
+    in property <bool> multi-select;
+    in property <int> selection-count;
+    in property <bool> mutating;
+    property <bool> threaded: true;
+    property <bool> confirm-delete;
     property <bool> unread;
+    callback thread-view(bool);
+    callback multi-select-changed(bool);
+    callback toggle-selection(string);
+    callback batch(int);
+    changed selection-count => { root.confirm-delete = false; }
     callback search(string, bool);
     callback open(string);
     callback page(int);
     public function focus-search() { search-box.focus(); }
     VerticalLayout {
-        padding: 14px; spacing: 8px;
-        Text { text: root.folder == "" ? "邮件" : root.folder; font-size: 25px; font-weight: 650; height: 44px; overflow: elide; }
+        padding: 16px; spacing: 8px;
+        Text { text: root.folder == "" ? "邮件" : root.folder; font-size: 20px; font-weight: 600; height: 28px; overflow: elide; }
+        Rectangle { height: 0px; }
         search-box := LineEdit {
+            height: 36px;
             enabled: root.interactive && root.configured; placeholder-text: "搜索当前文件夹";
             edited(query) => { root.search(query, root.unread); }
         }
         HorizontalLayout {
-            alignment: start; spacing: 6px;
-            Button { text: "全部"; checkable: true; checked: !root.unread; enabled: root.interactive && root.configured; clicked => { root.unread = false; root.search(search-box.text, false); } }
-            Button { text: "未读"; checkable: true; checked: root.unread; enabled: root.interactive && root.configured; clicked => { root.unread = true; root.search(search-box.text, true); } }
+            alignment: start; spacing: 10px;
+            HorizontalLayout {
+                alignment: start; spacing: 4px;
+                Button { height: 32px; text: "全部"; checkable: true; checked: !root.unread; enabled: root.interactive && root.configured; clicked => { root.unread = false; root.search(search-box.text, false); } }
+                Button { height: 32px; text: "未读"; checkable: true; checked: root.unread; enabled: root.interactive && root.configured; clicked => { root.unread = true; root.search(search-box.text, true); } }
+            }
+            HorizontalLayout {
+                spacing: 4px; alignment: start;
+                Button { height: 32px; text: root.threaded ? "按会话" : "按邮件"; enabled: root.interactive && root.configured && !root.multi-select;
+                clicked => { root.threaded = !root.threaded; root.thread-view(root.threaded); } }
+                Button { height: 32px; text: root.multi-select ? "退出多选" : "多选"; enabled: root.interactive && root.configured && !root.mutating;
+                clicked => { root.multi-select-changed(!root.multi-select); } }
+            }
+            if root.multi-select: Caption { text: "已选 " + root.selection-count; vertical-alignment: center; }
+        }
+        if root.multi-select: HorizontalLayout {
+            spacing: 5px; alignment: start;
+            Button { text: "已读"; enabled: root.interactive && !root.mutating && root.selection-count > 0; clicked => { root.batch(0); } }
+            Button { text: "未读"; enabled: root.interactive && !root.mutating && root.selection-count > 0; clicked => { root.batch(1); } }
+            Button { text: "归档"; enabled: root.interactive && !root.mutating && root.selection-count > 0; clicked => { root.batch(2); } }
+            Button { text: root.confirm-delete ? "确认删除" : "删除"; enabled: root.interactive && !root.mutating && root.selection-count > 0;
+                clicked => { if root.confirm-delete { root.confirm-delete = false; root.batch(3); } else { root.confirm-delete = true; } } }
         }
         Rule { height: 1px; }
         if root.messages.length == 0: Caption {
@@ -35,22 +66,26 @@ export component MailList inherits Rectangle {
         ListView {
             enabled: root.interactive;
             for item in root.messages: Selectable {
-                height: 79px;
-                selected: root.selected == item.id;
-                label: item.sender + "，" + item.subject;
-                activated => { if root.interactive { root.open(item.id); } }
-                if item.unread: Rectangle {
-                    x: 11px; y: 17px; width: 7px; height: 7px;
-                    border-radius: 3.5px; background: #2899f4;
+                height: item.source == "" ? 76px : 88px;
+                enabled: root.interactive;
+                selected: root.multi-select ? item.checked : root.selected == item.id;
+                label: (root.multi-select ? (item.checked ? "已选择，" : "未选择，") : "") + item.sender + "，" + item.subject;
+                activated => { if root.interactive { if root.multi-select { root.toggle-selection(item.id); } else { root.open(item.id); } } }
+                if root.multi-select: Text { x: 4px; y: 9px; font-size: 12px; text: item.checked ? "☑" : "☐"; }
+                if !root.multi-select && item.unread: Rectangle {
+                    x: 5px; y: 16px; width: 7px; height: 7px;
+                    border-radius: 3.5px; background: Palette.accent-background;
                 }
                 VerticalLayout {
-                    padding-left: 25px; padding-right: 7px; padding-top: 8px; padding-bottom: 8px; spacing: 2px;
+                    padding-left: 16px; padding-right: 16px; padding-top: 7px; padding-bottom: 7px; spacing: 1px;
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: item.sender; font-weight: item.unread ? 700 : 450; overflow: elide; horizontal-stretch: 1; }
-                        Caption { text: item.date; horizontal-alignment: right; }
+                        Text { text: item.sender; font-weight: item.unread ? 600 : 400; color: item.unread ? Palette.foreground : AppStyle.read-text; overflow: elide; horizontal-stretch: 1; }
+                        if item.thread-count > 1: Caption { text: "(" + item.thread-count + ")"; }
+                        Caption { horizontal-stretch: 0; text: item.date; horizontal-alignment: right; }
                     }
-                    Text { text: item.subject; font-weight: item.unread ? 650 : 500; overflow: elide; }
+                    Text { text: item.subject; font-weight: item.unread ? 600 : 400; color: item.unread ? Palette.foreground : AppStyle.read-text; overflow: elide; }
+                    if item.source != "": Caption { text: item.source; }
                     Caption { text: item.snippet; }
                 }
             }
