@@ -1,9 +1,20 @@
 import { Button, ScrollView, Palette, ListView } from "std-widgets.slint";
 import { AppStyle, Caption, Rule, Selectable } from "shared.slint";
 import { AttachmentRow, HistoryRow, InlineRow, LinkRow, Reading } from "types.slint";
+import { MailRegion } from "types.slint";
 
 export component Reader inherits Rectangle {
+    in property <[MailRegion]> page-regions;
+    in property <[image]> page-strips;
+    in property <string> render-notice;
+    in property <float> css-height;
+    in property <float> css-width;
+    callback reading-size(int, int, float);
     in property <Reading> mail;
+    in property <int> remote-images-remaining;
+    in property <bool> remote-images-loading;
+    in property <string> remote-images-notice;
+    callback request-remote-images;
     in property <[HistoryRow]> history;
     in property <[InlineRow]> inline-images;
     in property <[LinkRow]> links;
@@ -25,6 +36,8 @@ export component Reader inherits Rectangle {
     in property <bool> mutating;
     in property <bool> file-busy;
     in property <string> error;
+    in property <bool> browser-busy;
+    in property <string> browser-error;
     callback setup;
     callback reply;
     callback set-read;
@@ -49,59 +62,65 @@ export component Reader inherits Rectangle {
     }
     if root.mail.id != "": VerticalLayout {
         padding: 24px; spacing: 8px;
+        padding-left: root.width < 480px ? 12px : 24px;
+        padding-right: root.width < 480px ? 12px : 24px;
         Text { text: root.mail.subject; font-size: 20px; font-weight: 600; wrap: word-wrap; min-height: 28px; max-height: 56px; overflow: elide; accessible-role: text; accessible-label: root.mail.subject; }
         Text { text: root.mail.sender; overflow: elide; font-size: 14px; font-weight: 600; height: 20px; accessible-label: root.mail.sender; }
         HorizontalLayout {
-            height: 16px; spacing: 8px;
+            height: root.history.length > 0 ? 32px : 16px; spacing: 8px;
             if root.mail.recipients != "": Caption {
                 text: "收件人 " + root.mail.recipients;
-                horizontal-stretch: 1; accessible-label: self.text;
+                horizontal-stretch: 1; vertical-alignment: center; accessible-label: self.text;
             }
-            Caption { text: root.mail.date; }
+            Caption { text: root.mail.date; vertical-alignment: center; }
+            if root.history.length > 0: Button {
+                height: 32px; text: root.show-history ? "收起会话" : "会话历史"; enabled: root.interactive;
+                clicked => { root.show-history = !root.show-history; if root.show-history { root.show-links = false; } }
+            }
         }
         HorizontalLayout {
-            spacing: 6px; alignment: start;
+            spacing: 4px; alignment: start;
             Button { height: 34px; text: "回复"; enabled: root.interactive && root.mail.replyable && !root.loading; clicked => { root.reply(); } }
             Button { height: 34px; text: "回复全部"; enabled: root.interactive && root.mail.replyable && !root.loading; clicked => { root.reply-all(); } }
             Button { height: 34px; text: "转发"; enabled: root.interactive && !root.loading && root.error == ""; clicked => { root.forward(); } }
-            if root.history.length > 0: Button {
-                height: 34px; text: root.show-history ? "收起会话" : "会话历史"; enabled: root.interactive;
-                clicked => { root.show-history = !root.show-history; if root.show-history { root.show-links = false; } }
+            Button {
+                height: 34px; text: root.unread ? "标为已读" : "标为未读";
+                enabled: root.interactive && !root.loading && !root.mutating;
+                clicked => { root.set-read(); }
             }
-            Rectangle {
-                width: 36px; height: 34px;
-                Button {
-                    width: parent.width; height: parent.height; accessible-label: "更多邮件操作";
-                    enabled: root.interactive;
-                    clicked => { actions.show(); }
-                }
-                for index in 3: Rectangle {
-                    x: (parent.width - 15px) / 2 + index * 6px;
-                    y: (parent.height - self.height) / 2;
-                    width: 3px; height: 3px; border-radius: 1.5px;
-                    background: root.interactive ? Palette.foreground : AppStyle.secondary-text;
-                }
-                actions := PopupWindow {
-                    x: parent.width - self.width; y: parent.height + 4px;
-                    width: 188px; height: root.mail.rich ? 122px : 86px;
-                    close-policy: close-on-click-outside;
-                    Rectangle {
-                        background: Palette.background; border-radius: 8px;
-                        border-width: 1px; border-color: AppStyle.outline;
-                        VerticalLayout {
-                            padding: 6px; spacing: 4px;
-                            Button { height: 32px; text: root.unread ? "标为已读" : "标为未读"; enabled: !root.mutating; clicked => { actions.close(); root.set-read(); } }
-                            if root.mail.rich: Button { height: 32px; text: "在浏览器查看原版"; clicked => { actions.close(); root.browser(); } }
-                            Button { height: 32px; text: "删除"; enabled: !root.mutating; clicked => { actions.close(); root.delete(); } }
-                        }
-                    }
-                }
+            if root.mail.rich: Button {
+                height: 34px; text: root.browser-busy ? "打开中…" : "查看原版";
+                accessible-label: "在浏览器查看原版";
+                enabled: root.interactive && !root.loading && !root.browser-busy;
+                clicked => { root.browser(); }
+            }
+            Button {
+                height: 34px; text: "删除";
+                enabled: root.interactive && !root.loading && !root.mutating;
+                clicked => { root.delete(); }
             }
         }
         Rule { height: 1px; }
+        if root.browser-error != "": Caption {
+            text: root.browser-error; color: AppStyle.danger;
+            wrap: word-wrap; overflow: clip; accessible-role: text;
+        }
         if root.loading || root.error != "": Caption {
             text: root.loading ? "正在加载正文…" : root.error;
             height: 28px; wrap: word-wrap;
+        }
+        if root.render-notice != "": Caption {
+            text: root.render-notice;
+            wrap: word-wrap;
+        }
+        if root.remote-images-remaining > 0 || root.remote-images-notice != "": HorizontalLayout {
+            spacing: 10px; alignment: start;
+            if root.remote-images-remaining > 0: Button {
+                height: 32px; text: root.remote-images-loading ? "正在加载图片…" : "加载此邮件的图片";
+                enabled: root.interactive && !root.remote-images-loading;
+                clicked => { root.request-remote-images(); }
+            }
+            Caption { text: root.remote-images-notice; vertical-alignment: center; horizontal-stretch: 1; }
         }
         if root.show-history && root.history.length > 0: ListView {
             height: min(root.history.length * 28px, 84px);
@@ -118,16 +137,50 @@ export component Reader inherits Rectangle {
         }
         Rectangle {
             border-width: 1px; border-color: AppStyle.outline; border-radius: 4px;
-            background: Palette.control-background; vertical-stretch: 1;
+            background: root.css-height > 0 ? #ffffff : Palette.control-background;
+            vertical-stretch: 1;
             body-scroll := ScrollView {
                 x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
-                enabled: root.interactive; horizontal-scrollbar-policy: always-off;
-                content-width: self.visible-width;
-                content-height: max(self.visible-height, body-text.preferred-height + 24px);
-                changed visible-width => { self.content-x = 0px; }
+                property <string> message-id: root.mail.id;
+                property <length> device-pixel: 1phx;
+                function report-size() {
+                    root.reading-size(round(self.visible-width / self.device-pixel),
+                        round(self.visible-height / self.device-pixel), 1px / self.device-pixel);
+                }
+                changed device-pixel => { self.report-size(); }
+                enabled: root.interactive;
+                horizontal-scrollbar-policy: root.css-height > 0 ? as-needed : always-off;
+                content-width: root.css-height > 0 ? max(self.visible-width,root.css-width * 1px) : self.visible-width;
+                content-height: max(self.visible-height, root.css-height > 0 ? root.css-height * 1px : body-text.preferred-height + 24px);
+                init => { self.report-size(); }
+                changed message-id => { self.content-x = 0px; self.content-y = 0px; self.report-size(); }
+                changed content-height => { if self.content-y < self.visible-height - self.content-height { self.content-y = self.visible-height - self.content-height; } }
+                changed visible-width => { self.content-x = 0px; self.report-size(); }
+                changed visible-height => { self.report-size(); }
+                if root.css-height == 0 && root.render-notice == "" && !root.loading && root.error == "": Caption {
+                    x: 12px; y: 12px; text: "正在排版…";
+                }
+                if root.css-height > 0: Rectangle {
+                    width: root.css-width * 1px; height: root.css-height * 1px;
+                    for strip[i] in root.page-strips: Image {
+                        x: 0px; y: i * 1024phx;
+                        width: parent.width; height: strip.height * 1phx;
+                        source: strip; image-fit: fill;
+                    }
+                    for region in root.page-regions: TouchArea {
+                        x: region.left * 1px; y: region.top * 1px;
+                        width: region.w * 1px; height: region.h * 1px;
+                        enabled: root.interactive; mouse-cursor: pointer;
+                        clicked => {
+                            if region.link >= 0 { root.inspect-link(region.link); }
+                            else { root.inline-open(region.part); }
+                        }
+                    }
+                }
                 body-text := TextInput {
                     x: 12px; y: 12px; width: max(1px, body-scroll.visible-width - 40px);
                     height: self.preferred-height;
+                    visible: root.render-notice != "";
                     page-height: body-scroll.visible-height;
                     cursor-position-changed(position) => {
                         let cursor-y = position.y + self.y;
@@ -138,7 +191,7 @@ export component Reader inherits Rectangle {
                                 body-scroll.visible-height - cursor-y - 20px);
                         }
                     }
-                    text: root.mail.text; font-size: 14px; color: Palette.foreground;
+                    text: root.render-notice != "" ? root.mail.text : ""; font-size: 14px; color: Palette.foreground;
                     enabled: root.interactive; single-line: false; read-only: true; wrap: word-wrap;
                 }
             }

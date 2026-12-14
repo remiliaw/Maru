@@ -1,6 +1,12 @@
 # Maru 邮箱
 
-Maru 是使用 Rust、Slint 和 Fluent 控件的原生桌面邮箱。它把文件夹和邮件列表保存在 SQLite 中，在网络断开时仍可浏览已下载的正文。复杂 HTML 邮件会降级为可选中的原生文本，也可以用默认浏览器查看消毒后的原版。
+Maru 是使用 Rust、Slint 和 Fluent 控件的桌面邮箱。文件夹和邮件列表缓存在 SQLite 中，断网后仍可阅读已下载的邮件。
+
+正文统一由 Ultralight 2.0.0-beta.3 离屏渲染。HTML 经过清洗，纯文本转义后保留换行与缩进。远程图片默认拦截，只有用户确认后，Maru 才会为当前邮件加载受限的 HTTPS 图片。辅助进程禁用 JavaScript，按实际屏幕缩放比例绘制，将位图和链接位置经管道返回后退出。长邮件分段输出，链接仍由 Maru 确认。位图中的文字暂不支持直接选中复制。
+
+超出清洗限制时，Maru 会把可读文本交给同一引擎。辅助程序缺失、排版超过 5 秒、整页超过 12,582,912 物理像素或渲染失败时，阅读区会提示原因并显示可读文本。复杂邮件仍可在浏览器中查看原版。
+
+在浏览器中打开邮件时，初始预览会清洗 HTML 并阻止远程图片和邮件脚本。可以分别确认加载图片或运行脚本，也可以选择「全部启用」一次确认两项，授权仅在当前预览页有效。脚本模式允许邮件内联脚本和事件在隔离框架中运行，远程脚本、表单和弹窗仍受限制。
 
 ## 编译和启动
 
@@ -14,6 +20,33 @@ cargo build --release
 
 Windows Release 文件为 `target/release/mail-app.exe`。它使用 Windows GUI 子系统，静态包含 SQLite 与 MSVC C 运行库。
 
+### 构建 Ultralight 阅读器
+
+从 [Ultralight 官网](https://ultralig.ht/download/) 下载 Windows x64 SDK 2.0.0-beta.3，解压后在仓库根目录运行以下命令，将示例路径换成 SDK 目录。脚本需要 MSVC C++20 工具链。
+
+```powershell
+./crates/mail-app/ultralight/build.ps1 -Sdk C:\SDK\Ultralight
+cargo build --release --locked -p mail-app
+```
+
+程序会查找同级目录下的 `ultralight/maru-render.exe`。脚本同时复制 SDK 的 DLL、资源和许可文件。调试版可指定 `-Output target/debug/ultralight`。仅运行 Cargo 不会下载 SDK。
+
+也可使用 CMake 3.20+ 和对应平台的 SDK 构建。将输出的整个 `ultralight` 目录复制到客户端可执行文件旁，非 Windows 平台使用文件名 `maru-render`。目前只在 Windows x64 验证过运行效果。
+
+```sh
+cmake -S crates/mail-app/ultralight -B target/renderer-build -DCMAKE_PREFIX_PATH=/path/to/Ultralight -DCMAKE_BUILD_TYPE=Release
+cmake --build target/renderer-build --config Release
+```
+
+Windows 发布目录准备好后，可在项目根目录运行以下测试。默认工作区测试覆盖辅助程序缺失的处理，指定测试程序后还会验证 HTML、纯文本、主题和缩放切换。
+
+```powershell
+python crates/mail-app/ultralight/smoke.py
+$env:MARU_TEST_RENDERER = (Resolve-Path target/release/ultralight/maru-render.exe).Path
+cargo test -p mail-app --locked aggregate_reply
+Remove-Item Env:MARU_TEST_RENDERER
+```
+
 ## 首次使用
 
 1. 选择「添加邮箱账号」，填写邮箱、IMAP/SMTP 地址、端口和服务商提供的应用密码或授权码。按服务商要求勾选 STARTTLS。
@@ -23,6 +56,20 @@ Windows Release 文件为 `target/release/mail-app.exe`。它使用 Windows GUI 
 5. 编辑中的草稿会自动保存，也可在写信窗口丢弃。点击发送后可在「发件箱」查看投递状态。网络恢复后队列会自动重试，也可手动触发。投递结果未知时，先检查是否已送达再确认重试。
 6. 勾选「关闭时留在托盘」可继续后台同步。托盘菜单提供打开主窗口、立即同步和退出。Linux 需桌面支持 StatusNotifierItem；系统通知需在桌面设置中启用。
 7. 已发送邮件由服务商自动留底，或由 Maru 使用 IMAP 留底。可在账号设置中关闭 Maru 的留底。
+
+## Google 邮箱 OAuth2 登录
+
+1. 在 Google Cloud Console 创建类型为「桌面应用」的 OAuth 客户端。如果应用面向外部用户且处于测试状态，把要登录的 Gmail 账号加入测试用户。
+2. 在 Maru 数据目录创建纯文本 `.env`。Windows 默认路径为 `%LOCALAPPDATA%\Maru\.env`，设置了 `MARU_DATA_DIR` 时使用该目录。将 Google 客户端信息填入以下变量。
+
+   ```dotenv
+   MARU_GOOGLE_CLIENT_ID=你的桌面应用客户端ID
+   MARU_GOOGLE_CLIENT_SECRET=你的桌面应用客户端密钥
+   ```
+
+3. 在账号弹窗选择 Gmail 和「Google OAuth2」，点击「在浏览器中登录授权」。如果启动进程已经设置客户端 ID，Maru 优先使用该进程的客户端配置。
+
+Maru 使用系统浏览器、PKCE 和本机回调。Gmail 的 IMAP 和 SMTP 需要完整邮箱授权范围，公开分发时请遵循 Google 的验证要求。[Google 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app) · [Gmail IMAP/SMTP OAuth](https://developers.google.com/workspace/gmail/imap/xoauth2-protocol)
 
 ## 环境变量
 
@@ -50,7 +97,7 @@ cargo test --workspace
 cargo build --release --locked
 ```
 
-发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。将 `target/release/mail-app.exe` 和 `README.md` 放入 ZIP 即可分发。解压到本机固定路径后再注册协议。缓存和凭据分别保存在用户数据目录及系统凭据库。
+发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。发布时需核对 SDK 的分发许可，并将 `target/release/mail-app.exe`、`README.md` 和完整的 `ultralight` 子目录一起打包。解压到本机固定路径后再注册协议。缓存和凭据分别保存在用户数据目录及系统凭据库。
 
 Windows 11 22H2 起，系统可对原生窗口框架绘制 Mica。Slint 软件渲染的内容区使用 Fluent 纯色。旧系统或 DWM 拒绝材质时，应用继续使用 Fluent 纯色。主题菜单的手动浅色或深色可直接指定标题栏颜色。[Microsoft DWM 背景材质文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)
 

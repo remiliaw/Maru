@@ -3,13 +3,14 @@ import { Rule } from "shared.slint";
 import { Navigation } from "navigation.slint";
 import { MailList } from "mail-list.slint";
 import { Reader } from "reader.slint";
+import { MailRegion } from "types.slint";
+export { MailRegion }
 import { Sheet, Overlay, AccountDialog, ComposeDialog, DeleteDialog, OutboxDialog } from "dialogs.slint";
 import { AccountForm, AccountRow, HistoryRow, InlineRow, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading } from "types.slint";
 export { AccountForm, AccountRow, HistoryRow, InlineRow, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading }
 
 export component MaruTray inherits SystemTrayIcon {
-    in property <image> tray-image;
-    icon: root.tray-image;
+    icon: @image-url("../../../design/logo/maru-icon-16.png");
     title: "Maru";
     tooltip: "Maru 邮箱";
     callback open();
@@ -25,6 +26,10 @@ export component MaruTray inherits SystemTrayIcon {
 
 export component AppWindow inherits Window {
     title: "Maru 邮箱";
+    in property <bool> use-small-window-icon;
+    icon: root.use-small-window-icon
+        ? @image-url("../../../design/logo/maru-icon-16.png")
+        : @image-url("../../../design/logo/maru-icon-32.png");
     preferred-width: 1160px; preferred-height: 700px;
     min-width: 970px; min-height: 545px;
     background: Palette.background;
@@ -33,6 +38,9 @@ export component AppWindow inherits Window {
     callback native-theme-changed();
     changed theme-background => { root.native-theme-changed(); }
     changed explicit-theme => { root.native-theme-changed(); }
+    out property <bool> reading-dark: Palette.background.red < 128;
+    callback reading-theme-changed(bool);
+    changed reading-dark => { root.reading-theme-changed(root.reading-dark); }
     default-font-size: 14px;
 
     in property <[FolderRow]> folders;
@@ -79,8 +87,20 @@ export component AppWindow inherits Window {
     in property <string> status: "正在打开邮箱…";
     in property <bool> syncing;
     in property <Reading> reading;
+    in property <[MailRegion]> page-regions;
+    in property <[image]> page-strips;
+    in property <string> render-notice;
+    in property <float> css-height;
+    in property <float> css-width;
+    callback reading-size(int, int, float);
+    in property <int> remote-images-remaining;
+    in property <bool> remote-images-loading;
+    in property <string> remote-images-notice;
+    callback load-remote-images(string);
     in property <bool> unread;
     in property <bool> loading;
+    in property <bool> browser-busy;
+    in property <string> browser-error;
     in property <bool> mutating;
     in property <string> read-error;
     in property <bool> delete-permanent: true;
@@ -171,8 +191,15 @@ export component AppWindow inherits Window {
         Rule { width: 1px; }
         Reader {
             horizontal-stretch: 1;
+            page-regions: root.page-regions; page-strips: root.page-strips; render-notice: root.render-notice; css-height: root.css-height; css-width: root.css-width;
+            reading-size(w, h, scale) => { root.reading-size(w, h, scale); }
             mail: root.reading; attachments: root.attachments; configured: root.configured; interactive: root.modal == 0;
+            remote-images-remaining: root.remote-images-remaining;
+            remote-images-loading: root.remote-images-loading;
+            remote-images-notice: root.remote-images-notice;
+            request-remote-images => { root.modal = 6; }
             loading: root.loading; unread: root.unread; error: root.read-error; mutating: root.mutating;
+            browser-busy: root.browser-busy; browser-error: root.browser-error;
             file-busy: root.file-busy;
             history: root.history; inline-images: root.inline-images; links: root.links; history-more: root.history-more; history-back: root.history-back;
             history-open(id) => { root.history-open(id); }
@@ -236,6 +263,28 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: end; spacing: 8px;
                     Button { text: "在系统浏览器打开"; primary: true; clicked => { root.modal = 0; root.open-link(); } }
+                    Button { text: "取消"; clicked => { root.modal = 0; } }
+                }
+            }
+        }
+    }
+    if root.modal == 6: Overlay {
+        Sheet {
+            width: min(460px, parent.width - 44px); height: 188px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            VerticalLayout {
+                padding: 20px; spacing: 10px;
+                Text { text: "加载此邮件的图片？"; font-size: 20px; font-weight: 600; }
+                Text {
+                    text: "加载图片会联系图片服务器，可能让发件人知道你打开了邮件。此选择仅在本次阅读期间有效。";
+                    wrap: word-wrap; vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    alignment: end; spacing: 8px;
+                    Button {
+                        text: "加载图片"; primary: true;
+                        clicked => { root.modal = 0; root.load-remote-images(root.reading.id); }
+                    }
                     Button { text: "取消"; clicked => { root.modal = 0; } }
                 }
             }

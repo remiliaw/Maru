@@ -2790,6 +2790,7 @@ dependencies = [
  "async-imap",
  "base64",
  "chrono",
+ "cssparser",
  "dotenvy",
  "getrandom 0.4.3",
  "html5ever",
@@ -2802,6 +2803,7 @@ dependencies = [
  "open",
  "percent-encoding",
  "pulldown-cmark",
+ "resvg",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2812,6 +2814,7 @@ dependencies = [
  "tokio-native-tls",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

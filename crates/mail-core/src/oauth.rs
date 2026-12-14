@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -25,8 +26,12 @@ use crate::{
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum OAuthError {
-    #[error("请配置服务商桌面应用的 OAuth Client ID")]
+    #[error("桌面应用的 OAuth 配置无效")]
     Configuration,
+    #[error("缺少 {0}。请在 Maru 数据目录的 .env 中配置桌面应用的 OAuth Client ID。")]
+    MissingClientId(&'static str),
+    #[error("无法读取 OAuth 配置。请检查 Maru 数据目录中的 .env 文件。")]
+    ConfigurationFile,
     #[error("无法生成安全随机数")]
     Random,
     #[error("无法打开系统浏览器")]
@@ -90,23 +95,56 @@ pub struct OAuthConfig {
 
 impl OAuthConfig {
     pub fn from_env(provider: OAuthProvider) -> Result<Self, OAuthError> {
-        let var = match provider {
-            OAuthProvider::Microsoft => "MARU_MICROSOFT_CLIENT_ID",
-            OAuthProvider::Google => "MARU_GOOGLE_CLIENT_ID",
+        let (id_key, secret_key) = Self::keys(provider);
+        Self::from_values(
+            provider,
+            std::env::var(id_key).ok(),
+            secret_key.and_then(|key| std::env::var(key).ok()),
+        )
+    }
+
+    pub(crate) fn from_env_file(provider: OAuthProvider, path: &Path) -> Result<Self, OAuthError> {
+        let (id_key, secret_key) = Self::keys(provider);
+        let entries = match dotenvy::from_path_iter(path) {
+            Ok(entries) => entries,
+            Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(OAuthError::MissingClientId(id_key));
+            }
+            Err(_) => return Err(OAuthError::ConfigurationFile),
         };
-        let client_id = std::env::var(var)
-            .ok()
-            .filter(|id| !id.trim().is_empty())
-            .ok_or(OAuthError::Configuration)?;
-        let client_secret = (provider == OAuthProvider::Google)
-            .then(|| std::env::var("MARU_GOOGLE_CLIENT_SECRET").ok())
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .map(Secret::new);
+        let mut id = None;
+        let mut secret = None;
+        for entry in entries {
+            let (key, value) = entry.map_err(|_| OAuthError::ConfigurationFile)?;
+            if key == id_key {
+                id = Some(value);
+            } else if secret_key == Some(key.as_str()) {
+                secret = Some(value);
+            }
+        }
+        Self::from_values(provider, id, secret)
+    }
+
+    fn keys(provider: OAuthProvider) -> (&'static str, Option<&'static str>) {
+        match provider {
+            OAuthProvider::Microsoft => ("MARU_MICROSOFT_CLIENT_ID", None),
+            OAuthProvider::Google => ("MARU_GOOGLE_CLIENT_ID", Some("MARU_GOOGLE_CLIENT_SECRET")),
+        }
+    }
+
+    fn from_values(
+        provider: OAuthProvider,
+        id: Option<String>,
+        secret: Option<String>,
+    ) -> Result<Self, OAuthError> {
+        let client_id = id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| OAuthError::MissingClientId(Self::keys(provider).0))?;
         Ok(Self {
             provider,
             client_id,
-            client_secret,
+            client_secret: secret.filter(|value| !value.is_empty()).map(Secret::new),
         })
     }
 }

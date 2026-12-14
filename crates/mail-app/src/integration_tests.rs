@@ -103,7 +103,7 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
 
     let mailbox = format!("{b}|INBOX");
     connection.execute("UPDATE messages SET thread_id='fixture-thread',to_addresses=?2,cc_addresses='copy@example.test',
-        html='<a href=\"https://docs.example.test/guide\">Guide</a>' WHERE folder_id=?1",
+        html='<style>@media (prefers-color-scheme: dark){.tile{background-color:#232a39}}</style><a style=\"color:#16528c\" href=\"https://docs.example.test/guide\">Guide</a><img src=\"https://assets.example.test/cover.png\" alt=\"Cover\"><div class=\"tile\" style=\"height:30px;background-image:url(https://assets.example.test/backdrop.png)\"></div>' WHERE folder_id=?1",
         rusqlite::params![mailbox,format!("{b}@example.test\nother@example.test")]).unwrap();
     let latest: i64 = connection
         .query_row(
@@ -122,7 +122,7 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO inline_images VALUES (?1,4,'fixture image',2,2,?2)",
+            "INSERT INTO inline_images (message_id,part,label,width,height,rgba) VALUES (?1,4,'fixture image',2,2,?2)",
             rusqlite::params![latest, vec![255_u8; 16]],
         )
         .unwrap();
@@ -135,7 +135,8 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
     let (commands, rx) = mpsc::channel(16);
     connect(&window, commands.clone());
     let weak = window.as_weak();
-    let worker = thread::spawn(move || runtime.block_on(backend::run_with_storage(weak, rx, db)));
+    let worker =
+        thread::spawn(move || runtime.block_on(backend::run_with_storage(weak, rx, db, None)));
 
     wait_for(&events, "initial account", || {
         window.get_messages().row_count() == 1 && window.get_account_rows().row_count() == 2
@@ -155,11 +156,55 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
             && window.get_links().row_count() == 1
             && window.get_inline_images().row_count() == 1
     });
+    assert_eq!(window.get_remote_images_remaining(), 2);
+    window.invoke_reading_theme_changed(false);
+    window.invoke_reading_size(1000, 625, 1.25);
+    let ultra = std::env::var_os("MARU_TEST_RENDERER").is_some();
+    if ultra {
+        wait_for(&events, "Ultralight page", || window.get_css_height() > 0.);
+        assert!(window.get_page_regions().iter().any(|op| op.link == 0));
+        assert_eq!(
+            window.get_page_strips().row_data(0).unwrap().size().width,
+            1000
+        );
+        assert_eq!(window.get_css_width(), 800.);
+        window.invoke_reading_size(1200, 750, 1.5);
+        wait_for(&events, "DPI change at constant logical size", || {
+            window.get_page_strips().row_data(0).unwrap().size().width == 1200
+        });
+        assert_eq!(window.get_css_width(), 800.);
+        window.invoke_reading_theme_changed(true);
+        wait_for(&events, "dark reader CSS after a theme change", || {
+            window
+                .get_page_strips()
+                .row_data(0)
+                .unwrap()
+                .to_rgba8_premultiplied()
+                .is_some_and(|img| {
+                    img.as_bytes()
+                        .chunks_exact(4)
+                        .any(|p| p == [35, 42, 57, 255])
+                })
+        });
+    } else {
+        wait_for(&events, "missing renderer notice", || {
+            !window.get_render_notice().is_empty()
+        });
+        assert_eq!(window.get_css_height(), 0.);
+        assert!(!window.get_reading().text.is_empty());
+    }
     let older = window.get_history().row_data(1).unwrap();
     window.invoke_history_open(older.id.clone());
     wait_for(&events, "open older conversation mail", || {
         window.get_reading().id == older.id && window.get_reading().text == "Older message"
     });
+    if ultra {
+        wait_for(&events, "plain text via Ultralight", || {
+            window.get_css_height() > 0.
+        });
+        assert_eq!(window.get_page_regions().row_count(), 0);
+    }
+    assert_eq!(window.get_remote_images_remaining(), 0);
     window.invoke_select_mail(newest.id.clone());
     wait_for(&events, "reopen latest mail", || {
         window.get_links().row_count() == 1

@@ -1,9 +1,98 @@
 use super::*;
 use crate::{HistoryRow, InlineRow, LinkRow};
-
 pub(super) const HISTORY_PAGE: usize = 80;
 
+fn image_source(image: &InlineImage) -> slint::Image {
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        &image.rgba,
+        image.width,
+        image.height,
+    );
+    slint::Image::from_rgba8(pixels)
+}
+
 impl Backend {
+    pub(super) fn reflow(&mut self) {
+        if let (Some(open), Some(id)) = (&self.opened, self.selection)
+            && self.viewport.width > 0
+            && self.viewport.height > 0
+        {
+            self.layout_worker.render(
+                self.ui.clone(),
+                id,
+                open.layout.clone(),
+                self.viewport,
+                css_layout::Pictures {
+                    inline: open.inline_images.clone(),
+                    remote: open.remote_pixels.clone(),
+                },
+                self.reading_dark,
+            );
+        }
+    }
+    pub(super) fn load_remote_images(&mut self, id: i64) {
+        if self.remote_loading || self.selection != Some(id) {
+            return;
+        }
+        let Some(opened) = &self.opened else { return };
+        let urls = opened.remote_urls.clone();
+        if urls.is_empty() {
+            return;
+        }
+        self.remote_loading = true;
+        let generation = self.remote_generation;
+        post(&self.ui, |window| {
+            window.set_remote_images_loading(true);
+            window.set_remote_images_notice(Default::default());
+        });
+        self.tasks.spawn(async move {
+            let pictures = tokio::task::spawn_blocking(move || {
+                mail_core::parser::fetch_remote_pictures(&urls)
+            })
+            .await
+            .unwrap_or_default();
+            Completion::RemoteImages {
+                generation,
+                pictures,
+            }
+        });
+    }
+
+    pub(super) fn finish_remote_images(&mut self, generation: u64, pictures: Vec<RemotePicture>) {
+        if generation != self.remote_generation {
+            return;
+        }
+        self.remote_loading = false;
+        let Some(opened) = &mut self.opened else {
+            post(&self.ui, |window| window.set_remote_images_loading(false));
+            return;
+        };
+        opened
+            .remote_urls
+            .retain(|url| !pictures.iter().any(|picture| &picture.url == url));
+        let remaining = opened.remote_urls.len() as i32;
+        let failed = pictures.is_empty();
+        if !failed {
+            let cached = Arc::make_mut(&mut opened.remote_pixels);
+            cached.retain(|old| !pictures.iter().any(|new| new.url == old.url));
+            cached.extend(pictures);
+            cached.truncate(6);
+        }
+        post(&self.ui, move |window| {
+            let notice = if failed {
+                "图片未能加载，可重试或查看原版。"
+            } else if remaining > 0 {
+                "部分图片未能加载。"
+            } else {
+                ""
+            };
+            window.set_remote_images_remaining(remaining);
+            window.set_remote_images_loading(false);
+            window.set_remote_images_notice(notice.into());
+        });
+        self.reflow();
+    }
+
     pub(super) fn publish_reading_tools(&self) {
         let Some(mail) = &self.opened else { return };
         let links = mail
@@ -39,20 +128,16 @@ impl Backend {
         let back = self.history_offset > 0;
         post(&self.ui, move |window| {
             let images = images
-                .into_iter()
+                .iter()
                 .filter_map(|image| {
                     if !image.is_valid() {
                         return None;
                     }
-                    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                        &image.rgba,
-                        image.width,
-                        image.height,
-                    );
+                    let thumb = image_source(image);
                     Some(InlineRow {
                         id: image.part.to_string().into(),
-                        label: image.label.into(),
-                        thumb: slint::Image::from_rgba8(pixels),
+                        label: image.label.as_str().into(),
+                        thumb,
                     })
                 })
                 .collect();

@@ -31,11 +31,13 @@ export component Navigation inherits Rectangle {
             height: 40px; spacing: 8px; alignment: start;
             Rectangle {
                 width: 32px;
-                Rectangle {
+                Image {
+                    x: 0px;
                     y: (parent.height - self.height) / 2;
-                    width: 32px; height: 32px; border-radius: 8px;
-                    background: Palette.accent-background;
-                    Text { text: "M"; color: Palette.accent-foreground; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                    width: 32px; height: 32px;
+                    source: @image-url("../../../design/logo/maru-icon-32.png");
+                    image-fit: contain;
+                    accessible-role: none;
                 }
             }
             Text { text: "Maru"; font-size: 20px; font-weight: 600; vertical-alignment: center; }

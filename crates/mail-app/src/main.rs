@@ -3,6 +3,7 @@
 mod account;
 mod backend;
 mod files;
+#[cfg(windows)]
 mod icon;
 mod instance;
 #[cfg(test)]
@@ -17,7 +18,7 @@ use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use mail_core::credentials::Secret;
-use slint::{CloseRequestResponse, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{CloseRequestResponse, ComponentHandle};
 use tokio::{runtime::Builder, sync::mpsc};
 
 use backend::BackendCommand;
@@ -71,6 +72,11 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
         }
     });
     let handlers = bind.clone();
+    window.on_reading_size(move |w, h, scale| handlers(BackendCommand::ReadingSize(w, h, scale)));
+    let handlers = bind.clone();
+    window.on_reading_theme_changed(move |dark| handlers(BackendCommand::ReadingTheme(dark)));
+    bind(BackendCommand::ReadingTheme(window.get_reading_dark()));
+    let handlers = bind.clone();
     window.on_reply_mail(move |id| {
         if let Ok(id) = id.parse() {
             handlers(BackendCommand::Reply(id));
@@ -92,6 +98,12 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
     window.on_show_html(move |id| {
         if let Ok(id) = id.parse() {
             handlers(BackendCommand::Browser(id));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_load_remote_images(move |id| {
+        if let Ok(id) = id.parse() {
+            handlers(BackendCommand::LoadRemoteImages(id));
         }
     });
     let handlers = bind.clone();
@@ -197,22 +209,15 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
     window.on_send_mail(move |draft| bind(BackendCommand::Send(draft)));
 }
 
-fn tray_image() -> Image {
-    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-        &icon::pixels(32),
-        32,
-        32,
-    ))
-}
-
 fn configure_tray(window: &AppWindow) -> Result<MaruTray> {
     let tray = MaruTray::new().context("创建系统托盘失败")?;
-    tray.set_tray_image(tray_image());
     let weak = window.as_weak();
     tray.on_open(move || {
         if let Some(window) = weak.upgrade()
             && window.show().is_ok()
         {
+            #[cfg(windows)]
+            icon::apply_taskbar(&window);
             window.window().set_minimized(false);
         }
     });
@@ -256,6 +261,8 @@ fn main() -> Result<()> {
         instance::Startup::Primary(instance) => instance,
     };
     let window = AppWindow::new().context("创建主窗口失败")?;
+    #[cfg(windows)]
+    window.set_use_small_window_icon(true);
     window.set_provider_names(account::provider_names());
     window.on_update_provider(account::update_provider);
     let (commands, receiver) = mpsc::channel(64);
@@ -272,7 +279,17 @@ fn main() -> Result<()> {
     windows_theme::connect(&window);
     window.show().context("显示主窗口失败")?;
     #[cfg(windows)]
-    windows_theme::apply(&window);
+    {
+        windows_theme::apply(&window);
+        // The first show can queue native window creation for the event loop.
+        let weak = window.as_weak();
+        slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade() {
+                icon::apply_taskbar(&window);
+            }
+        })
+        .context("安排任务栏图标更新失败")?;
+    }
 
     let runtime = Builder::new_current_thread()
         .enable_all()

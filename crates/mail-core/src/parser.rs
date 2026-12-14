@@ -1,6 +1,16 @@
 //! MIME decoding and native/browser views of untrusted mail.
+#[cfg(windows)]
+mod browser_launch;
+mod css_urls;
+mod layout;
 mod media;
+mod remote;
+mod srcset;
+mod vector;
+pub use layout::{LayoutImage, LayoutMarkup, layout_markup};
 pub use media::{InlineImage, MailLink, mail_links, web_url};
+pub use remote::{RemotePicture, fetch_remote_pictures};
+pub use vector::{Raster as SvgRaster, SvgRasterBudget};
 
 use std::{
     collections::VecDeque,
@@ -21,6 +31,8 @@ pub enum ParseError {
     InvalidMessage,
     #[error("邮件没有 HTML 正文")]
     NoHtml,
+    #[error("无法启动默认浏览器")]
+    Browser(#[source] io::Error),
     #[error("处理 HTML 邮件失败")]
     Io(#[from] io::Error),
 }
@@ -146,6 +158,23 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, ParseError> {
         readable_text,
         attachments,
     })
+}
+
+/// Collect link targets and prepare layout from the same HTML tree.
+pub fn prepare_reader(
+    plain: Option<&str>,
+    html: Option<&str>,
+    images: &[InlineImage],
+) -> (Vec<MailLink>, Option<LayoutMarkup>) {
+    let Some(html) = html else {
+        return (mail_links(plain, None), None);
+    };
+    let tree = dom(html);
+    let links = media::links_from_tree(plain, Some(&tree));
+    let markup = (html.len() <= layout::MAX_HTML_BYTES)
+        .then(|| layout::from_tree(&tree, images, &links))
+        .flatten();
+    (links, markup)
 }
 
 fn dom(html: &str) -> RcDom {
@@ -463,6 +492,67 @@ impl HtmlExports {
         open::that(self.export_sanitized_html_to_temp(mail, allow_remote_images)?)?;
         Ok(())
     }
+
+    pub fn open_browser_preview(&mut self, mail: &ParsedMail) -> Result<(), ParseError> {
+        let path = self.export_browser_preview(mail)?;
+        #[cfg(windows)]
+        let result = browser_launch::open_preview(&path);
+        #[cfg(not(windows))]
+        let result = open::that_detached(&path);
+        result.map_err(ParseError::Browser)
+    }
+
+    fn export_browser_preview(&mut self, mail: &ParsedMail) -> Result<PathBuf, ParseError> {
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+        let original = mail.html.as_deref().ok_or(ParseError::NoHtml)?;
+        let offline = BASE64_STANDARD.encode(sanitize(original, false)?);
+        let with_images = BASE64_STANDARD.encode(sanitize(original, true)?);
+        let original = BASE64_STANDARD.encode(original);
+        let mut file = tempfile::Builder::new()
+            .prefix("maru-mail-")
+            .suffix(".html")
+            .tempfile()?;
+        // The Base64 alphabet cannot close the inert script element or add HTML.
+        write!(
+            file,
+            "{}<script type=\"text/plain\" id=\"mail-payload\">{offline}\n{with_images}\n{original}</script>\n</body></html>",
+            include_str!("parser/browser_preview.html"),
+        )?;
+        file.flush()?;
+        Ok(self.retain(file))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn browser_preview_inerts_original_until_opt_in() {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+    let mail = parse_mail(
+        b"Subject: fixture\r\nContent-Type: text/html\r\n\r\n<p onclick='alert(1)'>fixture</p><script>parent.postMessage('fixture', '*')</script><img src='https://example.test/image.png'>",
+    )
+    .unwrap();
+    let mut exports = HtmlExports::default();
+    let path = exports.export_browser_preview(&mail).unwrap();
+    let page = std::fs::read_to_string(&path).unwrap();
+    assert!(!page.contains("parent.postMessage"));
+    assert!(!page.contains("https://example.test/image.png"));
+    let (_, data) = page.split_once("id=\"mail-payload\">").unwrap();
+    let (data, _) = data.split_once("</script>").unwrap();
+    let payloads: Vec<_> = data
+        .lines()
+        .map(|line| String::from_utf8(BASE64_STANDARD.decode(line).unwrap()).unwrap())
+        .collect();
+    assert_eq!(payloads.len(), 3);
+    assert!(payloads[0].contains("<p>fixture</p>"));
+    assert!(!payloads[0].contains("<img"));
+    assert!(payloads[1].contains("https://example.test/image.png"));
+    assert!(!payloads[1].contains("onclick"));
+    assert!(!payloads[1].contains("<script"));
+    assert_eq!(Some(payloads[2].as_str()), mail.html.as_deref());
+    drop(exports);
+    assert!(!path.exists());
 }
 
 #[cfg(test)]

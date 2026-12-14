@@ -193,13 +193,8 @@ export component AccountDialog inherits Overlay {
             Rectangle {
                 height: 68px;
                 Rule { x: 0px; y: 0px; height: 1px; width: parent.width; }
-                if !root.oauth-only && !root.valid: Caption {
-                    x: 24px; y: 5px; width: parent.width - 48px; height: 18px;
-                    text: "测试连接通过后可保存账号。"; horizontal-alignment: right;
-                    vertical-alignment: center; accessible-role: text;
-                }
                 HorizontalLayout {
-                    x: 0px; y: !root.oauth-only && !root.valid ? 26px : 17px;
+                    x: 0px; y: (parent.height - self.height) / 2;
                     width: parent.width; height: 34px;
                     padding-left: 24px; padding-right: 24px; alignment: end; spacing: 8px;
                     if root.oauth-only || root.draft.oauth-available: Button {

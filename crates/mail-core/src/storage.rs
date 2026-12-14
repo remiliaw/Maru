@@ -599,8 +599,12 @@ impl Storage {
                 },
             ).optional()?.ok_or(StorageError::NotFound)?;
             if let Some(body) = &mut body {
-                body.inline_images=tx.prepare("SELECT part,label,width,height,rgba FROM inline_images WHERE message_id=?1 ORDER BY part")?
-                    .query_map([message_id],|r| Ok(crate::parser::InlineImage{part:r.get(0)?,label:r.get(1)?,width:r.get(2)?,height:r.get(3)?,rgba:r.get(4)?}))?
+                body.inline_images=tx.prepare("SELECT part,label,width,height,rgba,content_id,original_width,original_height FROM inline_images WHERE message_id=?1 ORDER BY part")?
+                    .query_map([message_id],|r| Ok(crate::parser::InlineImage{
+                        part:r.get(0)?,label:r.get(1)?,width:r.get(2)?,height:r.get(3)?,
+                        rgba:r.get(4)?,content_id:r.get(5)?,
+                        original_size:r.get::<_, Option<u32>>(6)?.zip(r.get(7)?),
+                    }))?
                     .collect::<rusqlite::Result<_>>()?;
                 body.attachments = tx.prepare("SELECT content_index,filename,mime_type,size_bytes FROM attachments
                     WHERE message_id=?1 ORDER BY content_index")?.query_map([message_id], |row| Ok(ParsedAttachment {
@@ -633,8 +637,10 @@ impl Storage {
             threads::index(&tx,&account,id,mail.subject.as_deref().unwrap_or_default(),&mail.thread)?;
             tx.execute("DELETE FROM inline_images WHERE message_id=?1",[id])?;
             for image in &mail.inline_images {
-                tx.execute("INSERT INTO inline_images VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![id,image.part,image.label,image.width,image.height,image.rgba])?;
+                let (original_width, original_height) = image.original_size.unzip();
+                tx.execute("INSERT INTO inline_images (message_id,part,label,width,height,rgba,content_id,original_width,original_height)
+                            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![id,image.part,image.label,image.width,image.height,image.rgba,image.content_id,original_width,original_height])?;
             }
             tx.execute("DELETE FROM attachments WHERE message_id=?1", [id])?;
             {
@@ -669,7 +675,7 @@ fn initialize(mut db: Connection) -> Result<Connection> {
             tx.execute_batch(DESKTOP_SCHEMA)?;
         }
         1 => tx.execute_batch(DESKTOP_SCHEMA)?,
-        2..=5 => {}
+        2..=7 => {}
         version => return Err(StorageError::Schema(version)),
     }
     if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 2 {
@@ -680,6 +686,18 @@ fn initialize(mut db: Connection) -> Result<Connection> {
     }
     if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 4 {
         threads::migrate(&tx)?;
+    }
+    if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 5 {
+        tx.execute_batch(
+            "ALTER TABLE inline_images ADD content_id TEXT; PRAGMA user_version = 6;",
+        )?;
+    }
+    if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 6 {
+        tx.execute_batch(
+            "ALTER TABLE inline_images ADD original_width INTEGER;
+             ALTER TABLE inline_images ADD original_height INTEGER;
+             PRAGMA user_version = 7;",
+        )?;
     }
     tx.commit()?;
     Ok(db)
@@ -748,6 +766,43 @@ mod tests {
     }
 
     #[test]
+    fn adds_content_ids_without_discarding_cached_inline_images() {
+        let db = initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.execute_batch(
+            "ALTER TABLE inline_images DROP COLUMN content_id;
+             ALTER TABLE inline_images DROP COLUMN original_width;
+             ALTER TABLE inline_images DROP COLUMN original_height;
+             PRAGMA user_version = 5;
+             INSERT INTO accounts(id,email,display_name) VALUES ('a','a@example.test','A');
+             INSERT INTO folders(id,account_id,display_name,remote_name) VALUES ('inbox','a','Inbox','INBOX');
+             INSERT INTO messages(id,folder_id,uid,date,subject,sender_name,sender_address,seen,starred)
+                VALUES (1,'inbox',1,0,'Message','','',0,0);
+             INSERT INTO inline_images VALUES (1,3,'Before upgrade',2,2,zeroblob(16));",
+        )
+        .unwrap();
+        let db = initialize(db).unwrap();
+        let preserved = db
+            .query_row(
+                "SELECT label,rgba,content_id,original_width,original_height FROM inline_images WHERE message_id=1 AND part=3",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<u32>>(3)?,
+                        row.get::<_, Option<u32>>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            preserved,
+            ("Before upgrade".into(), vec![0; 16], None, None, None)
+        );
+    }
+
+    #[test]
     fn upgrades_legacy_account_settings_without_touching_existing_cache_rows() {
         const ID: &str = "member@163.com|imap.163.com|993|false";
         const OLD: &str = r#"{
@@ -783,7 +838,7 @@ mod tests {
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 7);
         let draft: String = db
             .query_row(
                 "SELECT payload FROM drafts WHERE account_id=?1 AND slot=0",

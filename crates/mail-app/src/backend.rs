@@ -13,7 +13,10 @@ use mail_core::{
     AccountConfig, BackendEvent, Folder, OAuthPhase, OAuthProvider, ServiceError, SyncStatus,
     credentials::{AuthMethod, KeyringCredentialStore, Secret},
     imap_client::{FolderKind, ImapClient},
-    parser::{HtmlExports, InlineImage, MailLink, ParsedAttachment, ParsedMail, mail_links},
+    parser::{
+        HtmlExports, InlineImage, MailLink, ParsedAttachment, ParsedMail, RemotePicture,
+        prepare_reader,
+    },
     smtp_client::{
         MailOptions, OutgoingAttachment, PlainTextMail, attachment_total,
         prepare_mail_with_options, send_prepared,
@@ -34,10 +37,13 @@ use crate::{
 };
 
 mod accounts;
+mod css_layout;
 mod delivery;
 mod reading_tools;
 
 pub enum BackendCommand {
+    ReadingSize(i32, i32, f32),
+    ReadingTheme(bool),
     Activation(Option<crate::mailto::Activation>),
     ModalChanged(i32),
     LinkDraft,
@@ -66,6 +72,7 @@ pub enum BackendCommand {
     Seen(i64, bool),
     Delete(i64),
     Browser(i64),
+    LoadRemoteImages(i64),
     Verify(AccountForm, Secret),
     Save(AccountForm, Secret),
     Draft(DraftForm),
@@ -101,7 +108,14 @@ enum Completion {
         result: Result<()>,
     },
     Sent(Result<&'static str>),
-    Browser(Result<()>),
+    Browser {
+        id: i64,
+        result: Result<()>,
+    },
+    RemoteImages {
+        generation: u64,
+        pictures: Vec<RemotePicture>,
+    },
     Picked(Result<Vec<OutgoingAttachment>>),
     Downloaded(Result<Option<PathBuf>>),
 }
@@ -109,6 +123,7 @@ enum Completion {
 const PAGE: u32 = 80;
 
 struct RenderedMail {
+    markup: mail_core::parser::LayoutMarkup,
     mail: ParsedMail,
     links: Vec<MailLink>,
     history: Vec<InboxItem>,
@@ -203,6 +218,7 @@ struct ComposeState {
 
 /// The reading pane owns its text. The worker keeps only what its actions need.
 struct OpenedActions {
+    layout: Arc<mail_core::parser::LayoutMarkup>,
     has_rich_html: bool,
     attachments: Vec<ParsedAttachment>,
     sender_address: Option<String>,
@@ -214,10 +230,15 @@ struct OpenedActions {
     cc_addresses: Vec<String>,
     text: String,
     links: Vec<MailLink>,
-    inline_images: Vec<InlineImage>,
+    inline_images: Arc<Vec<InlineImage>>,
+    remote_pixels: Arc<Vec<RemotePicture>>,
+    remote_urls: Vec<String>,
 }
 
 struct Backend {
+    layout_worker: css_layout::Worker,
+    viewport: css_layout::Viewport,
+    reading_dark: bool,
     ui: slint::Weak<AppWindow>,
     db: Storage,
     tasks: JoinSet<Completion>,
@@ -236,6 +257,8 @@ struct Backend {
     history_more: bool,
     history_offset: u32,
     approved_link: Option<String>,
+    remote_generation: u64,
+    remote_loading: bool,
     owners: HashMap<i64, (String, String)>,
     selection_owner: Option<(String, String)>,
     settings_account: Option<String>,
@@ -273,10 +296,11 @@ pub async fn run(ui: slint::Weak<AppWindow>, commands: mpsc::Receiver<BackendCom
         Storage::open(dir.join("mail.sqlite"))
             .await
             .context("无法打开本地邮箱")
+            .map(|db| (db, dir.join(".env")))
     }
     .await;
-    let db = match result {
-        Ok(db) => db,
+    let (db, oauth_env_file) = match result {
+        Ok(opened) => opened,
         Err(error) => {
             post(&ui, move |window| {
                 window.set_status(format!("{error:#}").into())
@@ -284,18 +308,23 @@ pub async fn run(ui: slint::Weak<AppWindow>, commands: mpsc::Receiver<BackendCom
             return;
         }
     };
-    run_with_storage(ui, commands, db).await;
+    run_with_storage(ui, commands, db, Some(oauth_env_file)).await;
 }
 
 pub(super) async fn run_with_storage(
     ui: slint::Weak<AppWindow>,
     mut commands: mpsc::Receiver<BackendCommand>,
     db: Storage,
+    oauth_env_file: Option<PathBuf>,
 ) {
     let poll = PollSchedule::from_environment();
-    let accounts = mail_core::scheduler::AccountScheduler::new(db.clone(), poll.interval());
+    let accounts = mail_core::scheduler::AccountScheduler::new(db.clone(), poll.interval())
+        .with_oauth_env_file(oauth_env_file);
     let mut account_events = accounts.subscribe();
     let mut backend = Backend {
+        layout_worker: css_layout::Worker::default(),
+        viewport: css_layout::Viewport::default(),
+        reading_dark: false,
         ui,
         db,
         tasks: JoinSet::new(),
@@ -314,6 +343,8 @@ pub(super) async fn run_with_storage(
         history_more: false,
         history_offset: 0,
         approved_link: None,
+        remote_generation: 0,
+        remote_loading: false,
         owners: HashMap::new(),
         selection_owner: None,
         settings_account: None,
@@ -483,6 +514,26 @@ fn subject(header: &CachedHeader) -> &str {
 impl Backend {
     async fn handle(&mut self, command: BackendCommand) {
         match command {
+            BackendCommand::ReadingSize(w, h, scale) => {
+                if !(0.5..=8.0).contains(&scale) {
+                    return;
+                }
+                let size = css_layout::Viewport {
+                    width: w.clamp(1, 32768),
+                    height: h.clamp(1, 32768),
+                    scale,
+                };
+                if size != self.viewport {
+                    self.viewport = size;
+                    self.reflow();
+                }
+            }
+            BackendCommand::ReadingTheme(dark) => {
+                if dark != self.reading_dark {
+                    self.reading_dark = dark;
+                    self.reflow();
+                }
+            }
             BackendCommand::Activation(value) => {
                 post(&self.ui, |window| {
                     let _ = window.show();
@@ -539,6 +590,7 @@ impl Backend {
             }
             BackendCommand::InspectLink(..) => {}
             BackendCommand::OpenLink => self.open_link(),
+            BackendCommand::LoadRemoteImages(id) => self.load_remote_images(id),
             BackendCommand::AccountView(id) => {
                 if let Err(error) = self.select_view(id).await {
                     self.status(error.to_string());
@@ -604,25 +656,33 @@ impl Backend {
             BackendCommand::Seen(id, seen) => self.mutate(id, Some(seen)),
             BackendCommand::Delete(id) => self.mutate(id, None),
             BackendCommand::Browser(id) if self.selection == Some(id) && !self.exporting => {
-                if self.opened.as_ref().is_some_and(|mail| mail.has_rich_html)
-                    && let Some(engine) = self.selection_engine()
-                {
+                if self.opened.as_ref().is_some_and(|mail| mail.has_rich_html) {
+                    let Some(engine) = self.selection_engine() else {
+                        post(&self.ui, |window| {
+                            window.set_browser_error("无法读取此账号的缓存邮件".into());
+                        });
+                        return;
+                    };
                     self.exporting = true;
+                    post(&self.ui, |window| {
+                        window.set_browser_busy(true);
+                        window.set_browser_error(Default::default());
+                    });
                     let exports = self.exports.clone();
                     self.tasks.spawn(async move {
                         let result = async {
-                            let mail = engine.open_message(id).await?;
+                            let mail = engine.open_message(id).await.context("无法读取邮件正文")?;
                             tokio::task::spawn_blocking(move || -> Result<()> {
                                 let mut exports = exports
                                     .lock()
                                     .map_err(|_| anyhow::anyhow!("无法访问临时 HTML 文件"))?;
-                                exports.open_in_browser(&mail, false)?;
+                                exports.open_browser_preview(&mail)?;
                                 Ok(())
                             })
                             .await?
                         }
                         .await;
-                        Completion::Browser(result)
+                        Completion::Browser { id, result }
                     });
                 }
             }
@@ -797,11 +857,30 @@ impl Backend {
                 match *result {
                     Ok(rendered) => {
                         let RenderedMail {
+                            markup,
                             mail,
                             links,
                             history,
                         } = rendered;
-                        let legacy = mail.legacy_cache;
+                        let images = Arc::new(mail.inline_images);
+                        let mut seen = HashSet::new();
+                        let remote_urls: Vec<_> = markup
+                            .images
+                            .iter()
+                            .filter_map(|image| image.remote.as_ref())
+                            .filter(|url| seen.insert(url.as_str()))
+                            .take(6)
+                            .cloned()
+                            .collect();
+                        let remaining = remote_urls.len() as i32;
+                        let legacy = mail.legacy_cache
+                            || (images.iter().any(|image| {
+                                image.content_id.is_none() || image.original_size.is_none()
+                            }) && mail.html.as_ref().is_some_and(|html| {
+                                html.as_bytes()
+                                    .windows(4)
+                                    .any(|value| value.eq_ignore_ascii_case(b"cid:"))
+                            }));
                         let text = mail.readable_text;
                         self.history_more = history.len() > reading_tools::HISTORY_PAGE;
                         self.history = history
@@ -826,7 +905,9 @@ impl Backend {
                                 .into(),
                             })
                             .collect();
+                        self.layout_worker.cancel();
                         self.opened = Some(OpenedActions {
+                            layout: Arc::new(markup),
                             has_rich_html: rich,
                             attachments: mail.attachments,
                             sender_address: mail.sender_address,
@@ -836,7 +917,9 @@ impl Backend {
                             thread: mail.thread,
                             to_addresses: mail.to_addresses,
                             cc_addresses: mail.cc_addresses,
-                            inline_images: mail.inline_images,
+                            inline_images: images,
+                            remote_pixels: Arc::default(),
+                            remote_urls,
                             links,
                             text: text.clone(),
                         });
@@ -848,7 +931,14 @@ impl Backend {
                             reading.replyable = replyable;
                             window.set_reading(reading);
                             window.set_attachments(model(attachments));
+                            window.set_css_width(0.);
+                            window.set_css_height(0.);
+                            window.set_page_regions(Default::default());
+                            window.set_page_strips(Default::default());
+                            window.set_render_notice(Default::default());
+                            window.set_remote_images_remaining(remaining);
                         });
+                        self.reflow();
                         self.publish_reading_tools();
                         self.refresh_or_status().await;
                         if legacy {
@@ -861,6 +951,12 @@ impl Backend {
                 }
             }
             Completion::Opened { .. } => {}
+            Completion::RemoteImages {
+                generation,
+                pictures,
+            } => {
+                self.finish_remote_images(generation, pictures);
+            }
             Completion::Mutated { id, seen, result } => {
                 self.mutating = false;
                 post(&self.ui, |window| window.set_mutating(false));
@@ -892,11 +988,15 @@ impl Backend {
                 }
                 self.update_outbox().await;
             }
-            Completion::Browser(result) => {
+            Completion::Browser { id, result } => {
                 self.exporting = false;
-                if let Err(error) = result {
-                    self.status(format!("无法打开原版：{error:#}"));
-                }
+                let error = result.err().filter(|_| self.selection == Some(id));
+                post(&self.ui, move |window| {
+                    window.set_browser_busy(false);
+                    if let Some(error) = error {
+                        window.set_browser_error(format!("无法打开原版：{error:#}").into());
+                    }
+                });
             }
             Completion::Picked(result) => {
                 self.set_file_busy(false);
@@ -930,12 +1030,23 @@ impl Backend {
         self.selection = None;
         self.selection_owner = None;
         self.opened = None;
+        self.layout_worker.cancel();
         self.history.clear();
         self.history_more = false;
         self.history_offset = 0;
         self.approved_link = None;
+        self.remote_generation = self.remote_generation.wrapping_add(1);
+        self.remote_loading = false;
         post(&self.ui, |window| {
             window.set_reading(Reading::default());
+            window.set_css_width(0.);
+            window.set_css_height(0.);
+            window.set_page_strips(Default::default());
+            window.set_page_regions(Default::default());
+            window.set_render_notice(Default::default());
+            window.set_remote_images_remaining(0);
+            window.set_remote_images_loading(false);
+            window.set_remote_images_notice(Default::default());
             window.set_attachments(model(Vec::new()));
             window.set_inline_images(model(Vec::new()));
             window.set_links(model(Vec::new()));
@@ -944,6 +1055,7 @@ impl Backend {
             window.set_history_back(false);
             window.set_loading(false);
             window.set_read_error(Default::default());
+            window.set_browser_error(Default::default());
         });
     }
 
@@ -1789,8 +1901,15 @@ async fn render_mail(
         .conversation_history(account, id, 0, reading_tools::HISTORY_PAGE as u32 + 1)
         .await?;
     Ok(tokio::task::spawn_blocking(move || {
-        let links = mail_links(mail.plain_text.as_deref(), mail.html.as_deref());
+        let (links, markup) = prepare_reader(
+            mail.plain_text.as_deref(),
+            mail.html.as_deref(),
+            &mail.inline_images,
+        );
+        let markup = markup
+            .unwrap_or_else(|| mail_core::parser::LayoutMarkup::plain_text(&mail.readable_text));
         RenderedMail {
+            markup,
             mail,
             links,
             history,

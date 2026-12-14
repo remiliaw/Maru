@@ -15,6 +15,40 @@ fn config(provider: OAuthProvider) -> OAuthConfig {
 }
 
 #[test]
+fn desktop_oauth_env_file_configures_google_authorization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env");
+    assert!(matches!(
+        OAuthConfig::from_env_file(OAuthProvider::Google, &path),
+        Err(OAuthError::MissingClientId("MARU_GOOGLE_CLIENT_ID"))
+    ));
+    std::fs::write(&path, "MARU_GOOGLE_CLIENT_ID=test-desktop-client\n").unwrap();
+    let config = OAuthConfig::from_env_file(OAuthProvider::Google, &path).unwrap();
+    let url = authorization_url(
+        &config,
+        "http://127.0.0.1:1234/",
+        &nonce().unwrap(),
+        &nonce().unwrap(),
+        "a@example.test",
+    )
+    .unwrap();
+    assert_eq!(url.host_str(), Some("accounts.google.com"));
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "client_id" && value == "test-desktop-client")
+    );
+    assert!(matches!(
+        OAuthConfig::from_env_file(OAuthProvider::Microsoft, &path),
+        Err(OAuthError::MissingClientId("MARU_MICROSOFT_CLIENT_ID"))
+    ));
+    std::fs::write(&path, "MARU_GOOGLE_CLIENT_ID=\"unterminated\n").unwrap();
+    assert!(matches!(
+        OAuthConfig::from_env_file(OAuthProvider::Google, &path),
+        Err(OAuthError::ConfigurationFile)
+    ));
+}
+
+#[test]
 fn pkce_s256_and_provider_scopes() {
     // Public RFC 7636 Appendix B test vector.
     assert_eq!(

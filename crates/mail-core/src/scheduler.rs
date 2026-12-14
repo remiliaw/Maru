@@ -12,6 +12,7 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -67,6 +68,7 @@ pub struct AccountScheduler {
     accounts: BTreeMap<String, Account>,
     selected: Option<String>,
     interval: Duration,
+    oauth_env_file: Option<PathBuf>,
 }
 
 impl AccountScheduler {
@@ -78,7 +80,13 @@ impl AccountScheduler {
             accounts: BTreeMap::new(),
             selected: None,
             interval: interval.clamp(Duration::from_secs(1), Duration::from_secs(3600)),
+            oauth_env_file: None,
         }
+    }
+
+    pub fn with_oauth_env_file(mut self, path: Option<PathBuf>) -> Self {
+        self.oauth_env_file = path;
+        self
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
@@ -106,10 +114,15 @@ impl AccountScheduler {
         config: &AccountConfig,
         provider: OAuthProvider,
     ) -> Result<Arc<OAuthAccount>, OAuthError> {
+        let oauth = OAuthConfig::from_env(provider).or_else(|error| {
+            self.oauth_env_file.as_deref().map_or(Err(error), |path| {
+                OAuthConfig::from_env_file(provider, path)
+            })
+        })?;
         OAuthAccount::new(
             config.id.clone(),
             config.email.clone(),
-            OAuthConfig::from_env(provider)?,
+            oauth,
             self.events.clone(),
         )
         .map(Arc::new)

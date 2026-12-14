@@ -17,13 +17,21 @@ const MAX_LINKS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineImage {
     pub part: u32,
+    pub content_id: Option<String>,
     pub label: String,
     pub width: u32,
     pub height: u32,
+    pub original_size: Option<(u32, u32)>,
     pub rgba: Vec<u8>,
 }
 
 impl InlineImage {
+    pub fn intrinsic_size(&self) -> (u32, u32) {
+        self.original_size
+            .filter(|&(w, h)| (2..=MAX_SIDE).contains(&w) && (2..=MAX_SIDE).contains(&h))
+            .unwrap_or((self.width, self.height))
+    }
+
     pub fn is_valid(&self) -> bool {
         (1..=THUMB_WIDTH).contains(&self.width)
             && (1..=THUMB_HEIGHT).contains(&self.height)
@@ -51,8 +59,7 @@ pub fn web_url(value: &str) -> Option<Url> {
     (url.host().is_some() && url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
-fn html_values(html: &str, tag: &str, attribute: &str, limit: usize) -> Vec<String> {
-    let tree = dom(html);
+fn html_values(tree: &super::RcDom, tag: &str, attribute: &str, limit: usize) -> Vec<String> {
     let mut nodes = vec![tree.document.clone()];
     let mut values = Vec::new();
     let mut seen = HashSet::new();
@@ -97,7 +104,11 @@ fn html_values(html: &str, tag: &str, attribute: &str, limit: usize) -> Vec<Stri
 }
 
 pub fn mail_links(plain: Option<&str>, html: Option<&str>) -> Vec<MailLink> {
-    let html = html.map_or_else(Vec::new, |html| {
+    links_from_tree(plain, html.map(dom).as_ref())
+}
+
+pub(super) fn links_from_tree(plain: Option<&str>, tree: Option<&super::RcDom>) -> Vec<MailLink> {
+    let html = tree.map_or_else(Vec::new, |html| {
         html_values(html, "a", "href", MAX_LINKS * 4)
     });
     let plain = plain.into_iter().flat_map(|text| {
@@ -127,7 +138,15 @@ pub fn mail_links(plain: Option<&str>, html: Option<&str>) -> Vec<MailLink> {
         .collect()
 }
 
-fn thumbnail(bytes: &[u8]) -> Option<image::RgbaImage> {
+fn thumbnail(bytes: &[u8]) -> Option<(image::RgbaImage, (u32, u32))> {
+    bounded_image(bytes, THUMB_WIDTH, THUMB_HEIGHT)
+}
+
+pub(super) fn bounded_image(
+    bytes: &[u8],
+    width_limit: u32,
+    height_limit: u32,
+) -> Option<(image::RgbaImage, (u32, u32))> {
     if bytes.len() > MAX_COMPRESSED {
         return None;
     }
@@ -154,31 +173,94 @@ fn thumbnail(bytes: &[u8]) -> Option<image::RgbaImage> {
     limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    Some(
-        reader
-            .decode()
-            .ok()?
-            .thumbnail(THUMB_WIDTH, THUMB_HEIGHT)
-            .into_rgba8(),
-    )
+    let decoded = reader.decode().ok()?;
+    let pixels = if width > width_limit || height > height_limit {
+        decoded.thumbnail(width_limit, height_limit).into_rgba8()
+    } else {
+        decoded.into_rgba8()
+    };
+    Some((pixels, (width, height)))
 }
 
 pub(super) fn inline_images(message: &Message<'_>, html: Option<&str>) -> Vec<InlineImage> {
     let Some(html) = html else { return vec![] };
-    let refs = html_values(html, "img", "src", 128)
+    let tree = dom(html);
+    let mut refs = html_values(&tree, "img", "src", 128)
         .into_iter()
-        .filter_map(|value| {
-            let (scheme, cid) = value.trim().split_once(':')?;
-            if !scheme.eq_ignore_ascii_case("cid") {
-                return None;
-            }
-            let cid = percent_encoding::percent_decode_str(cid)
-                .decode_utf8()
-                .ok()?;
-            super::super::mail_headers::normalize_id(&cid)
-                .or_else(|| Some(cid.trim_matches(['<', '>']).to_owned()))
-        })
+        .filter_map(|value| content_id(&value))
         .collect::<HashSet<_>>();
+    if html.len() <= 768 * 1024 && refs.len() < 160 {
+        let mut nodes = vec![tree.document.clone()];
+        while let Some(node) = nodes.pop() {
+            if refs.len() >= 160 {
+                break;
+            }
+            if let NodeData::Element { name, attrs, .. } = &node.data {
+                let attributes = attrs.borrow();
+                let attribute = |key: &str| {
+                    attributes
+                        .iter()
+                        .find(|attr| &*attr.name.local == key)
+                        .map_or("", |attr| attr.value.as_ref())
+                };
+                if &*name.local == "video"
+                    && !invisible(&node)
+                    && let Some(id) = content_id(attribute("poster"))
+                {
+                    refs.insert(id);
+                }
+                if &*name.local == "img"
+                    || (&*name.local == "source"
+                        && super::srcset::supported_source_type(attribute("type"))
+                        && super::srcset::picture_parent(&node).is_some())
+                {
+                    for (url, _, _) in super::srcset::candidates(attribute("srcset")) {
+                        if refs.len() >= 160 {
+                            break;
+                        }
+                        if let Some(id) = content_id(url) {
+                            refs.insert(id);
+                        }
+                    }
+                }
+                if super::layout::allows_background_attribute(&name.local)
+                    && let Some(background) = attributes
+                        .iter()
+                        .find(|attr| &*attr.name.local == "background")
+                    && let Some(id) = content_id(&background.value)
+                {
+                    refs.insert(id);
+                }
+                let mut collect = |css: &str| {
+                    super::css_urls::visit(css, |_, url| {
+                        if refs.len() < 160
+                            && let Some(id) = content_id(url)
+                        {
+                            refs.insert(id);
+                        }
+                    });
+                };
+                for attr in attributes
+                    .iter()
+                    .filter(|attr| &*attr.name.local == "style")
+                {
+                    collect(&attr.value);
+                }
+                if &*name.local == "style" {
+                    for child in node.children.borrow().iter() {
+                        if let NodeData::Text { contents } = &child.data {
+                            collect(&contents.borrow());
+                        }
+                    }
+                }
+                if matches!(name.local.as_ref(), "video" | "svg") {
+                    continue;
+                }
+            }
+            nodes.extend(node.children.borrow().iter().cloned());
+        }
+    }
+    drop(tree);
     let mut seen = HashSet::new();
     message
         .parts()
@@ -189,10 +271,11 @@ pub(super) fn inline_images(message: &Message<'_>, html: Option<&str>) -> Vec<In
             if !refs.contains(&id) || seen.contains(&id) || part.decoded_len() > MAX_COMPRESSED {
                 return None;
             }
-            let image = thumbnail(&part.decoded())?;
-            seen.insert(id);
+            let (image, original_size) = thumbnail(&part.decoded())?;
+            seen.insert(id.clone());
             Some(InlineImage {
                 part: part.id(),
+                content_id: Some(id),
                 label: part
                     .attachment_name()
                     .unwrap_or("内嵌图片")
@@ -201,11 +284,24 @@ pub(super) fn inline_images(message: &Message<'_>, html: Option<&str>) -> Vec<In
                     .collect(),
                 width: image.width(),
                 height: image.height(),
+                original_size: Some(original_size),
                 rgba: image.into_raw(),
             })
         })
         .take(MAX_IMAGES)
         .collect()
+}
+
+pub(super) fn content_id(src: &str) -> Option<String> {
+    let (scheme, cid) = src.trim().split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("cid") {
+        return None;
+    }
+    let cid = percent_encoding::percent_decode_str(cid)
+        .decode_utf8()
+        .ok()?;
+    crate::mail_headers::normalize_id(&cid)
+        .or_else(|| Some(cid.trim_matches(['<', '>']).to_owned()))
 }
 
 #[cfg(test)]
@@ -227,7 +323,15 @@ mod tests {
         let small = png(1, 1);
         let mut raw="MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=fixture\r\n\r\n--fixture\r\nContent-Type: text/html\r\n\r\n".to_owned();
         raw.push_str("<img src='https://remote.example.test/image'><img src='cid:too-large@example.test'><img src='cid:tiny@example.test'>");
-        for index in 0..9 {
+        raw.push_str("<style>.hero{background-image:url('cid:img0@example.test')}</style><section class=hero></section>");
+        raw.push_str(
+            "<table><tr><td background='cid:img1@example.test'>Legacy background</td></tr></table>",
+        );
+        raw.push_str("<picture><source type='image/png' srcset='cid:img2@example.test 1x'><img alt='Responsive cover'></picture>");
+        raw.push_str(
+            "<video poster='cid:img3@example.test' src='cid:unreferenced@example.test'></video>",
+        );
+        for index in 4..9 {
             raw.push_str(&format!("<img src='cid:img{index}%40example.test'>"));
         }
         raw.push_str("\r\n");
@@ -248,7 +352,11 @@ mod tests {
         assert_eq!(parsed.inline_images[0].part, 5);
         assert!(parsed.inline_images.iter().all(|item| item.width <= 160
             && item.height <= 100
+            && item.intrinsic_size() == (260, 180)
             && item.rgba.len() == (item.width * item.height * 4) as usize));
+        let encoded_small = STANDARD.decode(png(26, 18)).unwrap();
+        let (small, size) = thumbnail(&encoded_small).unwrap();
+        assert_eq!(small.dimensions(), size);
         assert!(thumbnail(&vec![0; MAX_COMPRESSED + 1]).is_none());
         let mut exports = crate::parser::HtmlExports::default();
         let first = &parsed.inline_images[0];

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: http:; frame-src data:; base-uri 'none'; form-action 'none'">
+<title>Maru 邮件预览</title>
+<style>
+    :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+    header { padding: 0.75rem 1rem; border-bottom: 1px solid GrayText; }
+    p { margin: 0.4rem 0; }
+    button { font: inherit; padding: 0.35rem 0.65rem; margin: 0.25rem 0.4rem 0.25rem 0; }
+    dialog { max-width: min(28rem, 80vw); }
+    main { flex: 1; display: flex; }
+    iframe { width: 100%; min-height: 70vh; border: 0; }
+</style>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+    const [offline, withImages, original] =
+        document.getElementById("mail-payload").textContent.split("\n");
+    const imageButton = document.getElementById("images");
+    const scriptButton = document.getElementById("scripts");
+    const enableAllButton = document.getElementById("enable-all");
+    const preview = document.getElementById("preview");
+    const confirmation = document.getElementById("confirmation");
+    const confirmButton = document.getElementById("accept");
+    let imagesEnabled = false;
+    let scriptsEnabled = false;
+
+    function render() {
+        const iframe = document.createElement("iframe");
+        iframe.title = "邮件正文";
+        iframe.referrerPolicy = "no-referrer";
+        iframe.setAttribute("sandbox", scriptsEnabled
+            ? "allow-scripts"
+            : "allow-popups allow-popups-to-escape-sandbox");
+
+        const images = imagesEnabled ? "https: http:" : "'none'";
+        const scripts = scriptsEnabled ? "'unsafe-inline'" : "'none'";
+        const csp = `default-src 'none'; img-src ${images}; script-src ${scripts}; `
+            + "style-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; form-action 'none'";
+        const head = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+            + `<meta http-equiv="Content-Security-Policy" content="${csp}">`
+            + (scriptsEnabled ? "" : '<base target="_blank">')
+            + "<style>:root{color-scheme:light dark}body{overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>";
+        const payload = scriptsEnabled ? original : imagesEnabled ? withImages : offline;
+        iframe.src = "data:text/html;base64," + btoa(head + atob(payload));
+        preview.replaceChildren(iframe);
+
+        imageButton.textContent = imagesEnabled ? "阻止远程图片" : "加载远程图片";
+        scriptButton.textContent = scriptsEnabled ? "停止邮件脚本" : "运行邮件脚本";
+        enableAllButton.disabled = imagesEnabled && scriptsEnabled;
+        document.getElementById("status").textContent =
+            `远程图片${imagesEnabled ? "已启用" : "已阻止"} · 邮件脚本${scriptsEnabled ? "已启用" : "已停用"}`;
+    }
+
+    function confirmEnable(label, warning, enable) {
+        document.getElementById("warning").textContent = warning;
+        confirmButton.textContent = label;
+        confirmButton.onclick = () => {
+            confirmation.close();
+            enable();
+        };
+        confirmation.showModal();
+    }
+    document.getElementById("cancel").addEventListener("click", () => confirmation.close());
+
+    imageButton.addEventListener("click", () => {
+        if (imagesEnabled) {
+            imagesEnabled = false;
+            render();
+        } else {
+            confirmEnable("加载图片", "加载远程图片可能让发件人知道你已打开邮件。仅为当前预览加载？", () => {
+                imagesEnabled = true;
+                render();
+            });
+        }
+    });
+    scriptButton.addEventListener("click", () => {
+        if (scriptsEnabled) {
+            scriptsEnabled = false;
+            render();
+        } else {
+            confirmEnable("运行脚本", "邮件脚本可能篡改预览内容、伪装登录提示或让页面卡顿。仅在隔离框架中运行当前邮件的内联脚本？", () => {
+                scriptsEnabled = true;
+                render();
+            });
+        }
+    });
+    enableAllButton.addEventListener("click", () => {
+        confirmEnable("全部启用", "加载远程图片可能让发件人知道你已打开邮件。邮件脚本可能篡改预览内容、伪装登录提示或让页面卡顿。仅为当前预览加载远程图片，并在隔离框架中运行内联脚本？", () => {
+            imagesEnabled = true;
+            scriptsEnabled = true;
+            render();
+        });
+    });
+    render();
+});
+</script>
+</head>
+<body>
+<header>
+    <strong>Maru 邮件预览</strong>
+    <p id="status" role="status">远程图片已阻止 · 邮件脚本已停用</p>
+    <button id="images" type="button">加载远程图片</button>
+    <button id="scripts" type="button">运行邮件脚本</button>
+    <button id="enable-all" type="button">全部启用</button>
+    <noscript><p>此预览需要浏览器允许 Maru 本地预览页的脚本。</p></noscript>
+</header>
+<dialog id="confirmation" aria-labelledby="confirmation-title" aria-describedby="warning">
+    <strong id="confirmation-title">确认预览权限</strong>
+    <p id="warning"></p>
+    <button id="accept" type="button"></button>
+    <button id="cancel" type="button" autofocus>取消</button>
+</dialog>
+<main id="preview"></main>

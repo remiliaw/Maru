@@ -24,7 +24,14 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "=0.6.2"
 slint = { workspace = true, features = ["raw-window-handle-06"] }
-windows-sys = { version = "=0.61.2", features = ["Win32_Graphics_Dwm", "Win32_Foundation"] }
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

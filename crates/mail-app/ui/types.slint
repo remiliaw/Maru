@@ -3,6 +3,7 @@ export struct HistoryRow { id: string, label: string }
 export struct InlineRow { id: string, label: string, thumb: image }
 export struct LinkRow { host: string, url: string }
 export struct MailRow { checked: bool, thread-count: int, source: string, id: string, sender: string, subject: string, snippet: string, date: string, unread: bool }
+export struct MailRegion { left: float, top: float, w: float, h: float, link: int, part: string }
 export struct FolderRow { id: string, name: string, unread: string }
 export struct AttachmentRow { id: string, name: string, detail: string }
 export struct AccountForm {

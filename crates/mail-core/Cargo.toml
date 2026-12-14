@@ -14,7 +14,7 @@ mail-protocols = [
 mail-services = [
     "mail-protocols", "dep:ammonia", "dep:html5ever", "dep:markup5ever_rcdom",
     "dep:open", "dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:sha2",
-    "dep:ureq", "dep:serde_json", "dep:image", "dep:percent-encoding",
+    "dep:ureq", "dep:serde_json", "dep:image", "dep:percent-encoding", "dep:dotenvy", "dep:windows-sys", "dep:cssparser", "dep:resvg",
 ]
 
 [dependencies]
@@ -22,8 +22,11 @@ ammonia = { workspace = true, optional = true }
 async-imap = { workspace = true, optional = true }
 base64 = { version = "=0.23.1", optional = true }
 chrono.workspace = true
+cssparser = { version = "=0.38.0", default-features = false, optional = true }
+dotenvy = { version = "=0.15.7", optional = true }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 percent-encoding = { version = "=2.3.2", optional = true }
+resvg = { version = "=0.49.0", default-features = false, optional = true }
 pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"], optional = true }
 html5ever = { version = "=0.40.1", optional = true }
 lettre = { workspace = true, optional = true }
@@ -50,6 +53,7 @@ serde_json = "=1.0.154"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { workspace = true, optional = true, features = ["windows-native"] }
+windows-sys = { version = "=0.61.2", optional = true, features = ["Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true, optional = true, features = ["apple-native"] }
