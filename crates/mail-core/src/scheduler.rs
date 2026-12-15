@@ -224,13 +224,8 @@ impl AccountScheduler {
             }
             poll_account(&id, interval, events, rx, || async {
                 // A migrated cache may use a different local ID for this remote folder.
-                let existing = db
-                    .folders(&id)
-                    .await?
-                    .into_iter()
-                    .find(|row| row.folder.remote_name.eq_ignore_ascii_case("INBOX"));
-                let folder_id = if let Some(row) = existing {
-                    row.folder.id
+                let folder_id = if let Some(existing) = db.inbox_id(&id).await? {
+                    existing
                 } else {
                     db.save_folder(folder.clone()).await?;
                     folder.id.clone()

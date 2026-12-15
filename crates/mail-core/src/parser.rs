@@ -9,7 +9,7 @@ mod srcset;
 mod vector;
 pub use layout::{LayoutImage, LayoutMarkup, layout_markup};
 pub use media::{InlineImage, MailLink, mail_links, web_url};
-pub use remote::{RemotePicture, fetch_remote_pictures};
+pub use remote::{RemotePicture, fetch_remote_pictures, fetch_remote_pictures_while};
 pub use vector::{Raster as SvgRaster, SvgRasterBudget};
 
 use std::{

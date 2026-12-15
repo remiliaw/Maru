@@ -94,3 +94,63 @@ async fn mailbox_10000() {
 fn ms(elapsed: Duration) -> f64 {
     elapsed.as_secs_f64() * 1000.0
 }
+
+#[tokio::test]
+#[ignore = "manual sparse unread and folder discovery benchmark"]
+async fn sparse_unread_and_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Storage::open(dir.path().join("sparse.sqlite"))
+        .await
+        .unwrap();
+    db.save_account("bench", "bench@example.test", "Bench")
+        .await
+        .unwrap();
+    let folders: Vec<_> = (0..200)
+        .map(|i| Folder {
+            id: format!("f{i}"),
+            account_id: "bench".into(),
+            display_name: format!("Folder {i}"),
+            remote_name: format!("Folder {i}"),
+        })
+        .collect();
+    let mut discovery = Vec::new();
+    for _ in 0..5 {
+        let items = folders.clone();
+        let start = Instant::now();
+        db.save_folders(items).await.unwrap();
+        discovery.push(start.elapsed());
+    }
+    discovery.sort_unstable();
+    assert_eq!(db.folders("bench").await.unwrap().len(), 200);
+    db.call(|db| {
+        db.execute_batch(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<100000)
+        INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred)
+        SELECT 'f0',i,i,'Fixture','Bench','bench@example.test',i%500<>0,0 FROM seq;",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let mut samples = Vec::new();
+    for _ in 0..RUNS {
+        let start = Instant::now();
+        let rows = db
+            .folder_page("bench", "f0", "", true, 0, 81)
+            .await
+            .unwrap();
+        samples.push(start.elapsed());
+        assert_eq!(rows.len(), 81);
+        for (idx, item) in rows.iter().enumerate() {
+            assert_eq!(item.header.uid, 100000 - idx as u32 * 500);
+            assert!(!item.header.seen);
+        }
+    }
+    samples.sort_unstable();
+    println!(
+        "200 folders median={:.3} ms, sparse unread median={:.3} ms p95={:.3} ms",
+        ms(discovery[2]),
+        ms(samples[RUNS / 2]),
+        ms(samples[RUNS - 2])
+    );
+}

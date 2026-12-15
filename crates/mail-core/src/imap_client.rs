@@ -286,6 +286,16 @@ struct Worker {
 
 type TlsSession = Session<tokio_native_tls::TlsStream<TcpStream>>;
 
+// Only for raw reads. Each download owns a fresh session, so cancelling
+// drops the socket and any partial literal. Writes must still finish.
+async fn deliver_raw(mut reply: Reply<Vec<u8>>, download: impl Future<Output = Result<Vec<u8>>>) {
+    tokio::select! {
+        biased;
+        _ = reply.closed() => {}
+        result = download => { let _ = reply.send(result); }
+    }
+}
+
 impl Worker {
     async fn run(self, mut requests: mpsc::Receiver<Request>) {
         while let Some(request) = requests.recv().await {
@@ -339,12 +349,11 @@ impl Worker {
                     validity,
                     reply,
                 } => {
-                    self.handle_with_deadline(
-                        reply,
-                        self.deadline.max(Duration::from_secs(90)),
+                    let download = self.execute(
                         async |session| raw_at(session, &folder, uid, validity).await,
-                    )
-                    .await
+                        self.deadline.max(Duration::from_secs(90)),
+                    );
+                    deliver_raw(reply, download).await;
                 }
                 #[cfg(feature = "mail-services")]
                 Request::Delta {
@@ -994,6 +1003,100 @@ async fn change_message<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Se
     }
 }
 
+// folder_state supplies at most 10,000 sorted UIDs. Keep each encoded set
+// within the former worst case of 250 ten-digit UIDs and 249 commas.
+#[cfg(feature = "mail-services")]
+fn flag_set(uids: &[u32]) -> (String, usize) {
+    use std::fmt::Write;
+    let mut set = String::new();
+    let mut start = 0;
+    while start < uids.len() {
+        let mut end = start;
+        while end + 1 < uids.len() && uids[end].checked_add(1) == Some(uids[end + 1]) {
+            end += 1;
+        }
+        let before = set.len();
+        if before != 0 {
+            set.push(',');
+        }
+        let _ = write!(set, "{}", uids[start]);
+        if end != start {
+            let _ = write!(set, ":{}", uids[end]);
+        }
+        if set.len() > 2749 {
+            set.truncate(before);
+            break;
+        }
+        start = end + 1;
+    }
+    (set, start)
+}
+
+#[cfg(feature = "mail-services")]
+async fn fetch_cached_flags<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut Session<T>,
+    mut cached: &[u32],
+    flags: &mut Vec<MessageFlags>,
+) -> Result<()> {
+    while !cached.is_empty() {
+        let (set, count) = flag_set(cached);
+        let before = flags.len();
+        match fetch_flag_set(session, &set, &cached[..count], flags).await {
+            Ok(()) => cached = &cached[count..],
+            Err(ServiceError::Rejected) if set.contains(':') || count > 250 => {
+                // A server may impose a UID count limit. Discard any partial
+                // responses to the rejected command before retrying explicitly.
+                flags.truncate(before);
+                for batch in cached.chunks(250) {
+                    let explicit = batch
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    fetch_flag_set(session, &explicit, batch, flags).await?;
+                }
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mail-services")]
+async fn fetch_flag_set<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut Session<T>,
+    set: &str,
+    uids: &[u32],
+    flags: &mut Vec<MessageFlags>,
+) -> Result<()> {
+    run_tagged(
+        session,
+        &format!("UID FETCH {set} (UID FLAGS)"),
+        |response| {
+            if let Response::Fetch(_, attrs) = response
+                && let Some(uid) = fetch_uid(attrs)
+                && uids.binary_search(&uid).is_ok()
+                && let Some(values) = attrs.iter().find_map(|attr| match attr {
+                    AttributeValue::Flags(values) => Some(values),
+                    _ => None,
+                })
+            {
+                flags.push(MessageFlags {
+                    uid,
+                    seen: values
+                        .iter()
+                        .any(|flag| Flag::from(flag.as_ref()) == Flag::Seen),
+                    starred: values
+                        .iter()
+                        .any(|flag| Flag::from(flag.as_ref()) == Flag::Flagged),
+                });
+            }
+        },
+    )
+    .await
+}
+
 #[cfg(feature = "mail-services")]
 async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     session: &mut Session<T>,
@@ -1044,38 +1147,7 @@ async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send
         })
         .await?;
     }
-    for uids in cached.chunks(250) {
-        let set = uids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        run_tagged(
-            session,
-            &format!("UID FETCH {set} (UID FLAGS)"),
-            |response| {
-                if let Response::Fetch(_, attrs) = response
-                    && let Some(uid) = fetch_uid(attrs)
-                    && uids.contains(&uid)
-                    && let Some(values) = attrs.iter().find_map(|attr| match attr {
-                        AttributeValue::Flags(values) => Some(values),
-                        _ => None,
-                    })
-                {
-                    flags.push(MessageFlags {
-                        uid,
-                        seen: values
-                            .iter()
-                            .any(|flag| Flag::from(flag.as_ref()) == Flag::Seen),
-                        starred: values
-                            .iter()
-                            .any(|flag| Flag::from(flag.as_ref()) == Flag::Flagged),
-                    });
-                }
-            },
-        )
-        .await?;
-    }
+    fetch_cached_flags(session, cached, &mut flags).await?;
     let high_uid = last
         .max(target.unwrap_or_default())
         .max(headers.last_key_value().map_or(0, |(&uid, _)| uid));
@@ -1236,6 +1308,105 @@ mod tests {
             ),
             FolderKind::Archive
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_raw_read_drops_partial_literal() {
+        let (client, server) = tokio::io::duplex(2048);
+        let (reply, receiver) = oneshot::channel();
+        let download = async move {
+            let mut client = Client::new(client);
+            read_greeting(&mut client).await?;
+            let mut session = client
+                .login("local", format!("{:?}", std::time::SystemTime::now()))
+                .await
+                .unwrap();
+            raw_at(&mut session, "INBOX", 9, Some(1)).await
+        };
+        let wire = async move {
+            let mut server = BufReader::new(server);
+            server.write_all(b"* OK ready\r\n").await.unwrap();
+            let (tag, _) = read_command(&mut server).await;
+            server
+                .write_all(format!("{tag} OK done\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (tag, cmd) = read_command(&mut server).await;
+            assert_eq!(cmd, "EXAMINE \"INBOX\"");
+            server
+                .write_all(
+                    format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{tag} OK done\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let (_, cmd) = read_command(&mut server).await;
+            assert!(cmd.starts_with("UID FETCH 9 "));
+            server
+                .write_all(b"* 1 FETCH (UID 9 BODY[]<0> {9000}\r\n")
+                .await
+                .unwrap();
+            // More than the duplex capacity forces the client to start reading.
+            server.write_all(&[b'x'; 4096]).await.unwrap();
+            drop(receiver);
+            assert_eq!(server.read_line(&mut String::new()).await.unwrap(), 0);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(deliver_raw(reply, download), wire);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_raw_read_closes_the_socket_and_unblocks_the_queue() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let store = Arc::new(MemoryCredentialStore::default());
+        store
+            .save(
+                "local",
+                CredentialService::Imap,
+                &Secret::new(address.to_string()),
+            )
+            .unwrap();
+        let client = ImapClient::spawn(
+            ServerConfig {
+                host: address.ip().to_string(),
+                port: address.port(),
+                username: "local".into(),
+                tls: SecurityMode::StartTls,
+            },
+            "local".into(),
+            store,
+            AuthMethod::Password,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        timeout(Duration::from_secs(5), async {
+            let reader = client.clone();
+            let first = tokio::spawn(async move { reader.fetch_raw("INBOX", 1).await });
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stalled = BufReader::new(socket);
+            stalled.write_all(b"* OK waiting\r\n").await.unwrap();
+            assert_eq!(read_command(&mut stalled).await.1, "STARTTLS");
+            let second = tokio::spawn(async move { client.fetch_raw("INBOX", 2).await });
+            let start = std::time::Instant::now();
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            assert_eq!(stalled.read_line(&mut String::new()).await.unwrap(), 0);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut next = BufReader::new(socket);
+            next.write_all(b"* OK ready\r\n").await.unwrap();
+            let (tag, command) = read_command(&mut next).await;
+            assert_eq!(command, "STARTTLS");
+            println!("cancel to next command: {:?}", start.elapsed());
+            next.write_all(format!("{tag} NO refused\r\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(second.await.unwrap(), Err(ServiceError::Tls));
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -1462,6 +1633,88 @@ mod tests {
         "Date: Fri, 27 Nov 2026 17:00:00 +0800\r\n\r\n",
     );
     const TEST_MAIL: &[u8] = b"Subject: Raw\r\n\r\nHello.\r\n";
+
+    #[cfg(feature = "mail-services")]
+    #[test]
+    fn flag_sets_are_exact_and_bounded() {
+        assert_eq!(
+            flag_set(&[1, 2, 3, 7, 10, 11, u32::MAX]),
+            ("1:3,7,10:11,4294967295".into(), 7)
+        );
+        let sparse: Vec<_> = (0..10_000).map(|i| 1_000_000_000 + i * 2).collect();
+        for batch in sparse.chunks(250) {
+            let (set, n) = flag_set(batch);
+            assert_eq!((set.len(), n), (2749, 250));
+        }
+        assert_eq!(flag_set(&sparse).1, 250);
+        assert_eq!(
+            flag_set(&[u32::MAX - 1, u32::MAX]).0,
+            "4294967294:4294967295"
+        );
+    }
+
+    #[cfg(feature = "mail-services")]
+    #[tokio::test]
+    async fn flags_batch_ten_thousand_and_retry_rejected_ranges() {
+        let (socket, server) = tokio::io::duplex(4096);
+        let mock = tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            server.write_all(b"* OK Ready\r\n").await.unwrap();
+            let (tag, _) = read_command(&mut server).await;
+            server
+                .write_all(format!("{tag} OK login\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (tag, cmd) = read_command(&mut server).await;
+            assert_eq!(cmd, "UID FETCH 1:10000 (UID FLAGS)");
+            for uid in 1..=10000 {
+                server
+                    .write_all(format!("* {uid} FETCH (UID {uid} FLAGS (\\Seen))\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            server
+                .write_all(format!("{tag} OK done\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (tag, cmd) = read_command(&mut server).await;
+            assert_eq!(cmd, "UID FETCH 1:3,5 (UID FLAGS)");
+            server
+                .write_all(
+                    format!("* 1 FETCH (UID 1 FLAGS ())\r\n{tag} NO unsupported\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let (tag, cmd) = read_command(&mut server).await;
+            assert_eq!(cmd, "UID FETCH 1,2,3,5 (UID FLAGS)");
+            server.write_all(format!("* 2 FETCH (UID 4 FLAGS ())\r\n* 3 FETCH (UID 5 FLAGS (\\Flagged))\r\n{tag} OK done\r\n").as_bytes()).await.unwrap();
+        });
+        let mut client = Client::new(socket);
+        read_greeting(&mut client).await.unwrap();
+        let mut session = client
+            .login("local", format!("{:?}", std::time::SystemTime::now()))
+            .await
+            .unwrap();
+        let mut flags = vec![];
+        let dense: Vec<_> = (1..=10000).collect();
+        fetch_cached_flags(&mut session, &dense, &mut flags)
+            .await
+            .unwrap();
+        assert_eq!(flags.len(), dense.len());
+        assert!(
+            flags
+                .iter()
+                .zip(dense)
+                .all(|(flag, uid)| flag.uid == uid && flag.seen)
+        );
+        flags.clear();
+        fetch_cached_flags(&mut session, &[1, 2, 3, 5], &mut flags)
+            .await
+            .unwrap();
+        assert_eq!(flags.len(), 1);
+        assert!(flags[0].uid == 5 && flags[0].starred);
+        mock.await.unwrap();
+    }
 
     #[cfg(feature = "mail-services")]
     #[test]

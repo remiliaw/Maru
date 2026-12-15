@@ -107,19 +107,27 @@ impl Backend {
             return;
         }
         self.next_delivery = tokio::time::Instant::now() + Duration::from_secs(5);
+        let now = now_seconds();
+        let due = match self.db.due_delivery_accounts(now).await {
+            Ok(due) if due.is_empty() => return,
+            Ok(due) => due,
+            Err(error) => {
+                self.status(format!("无法检查发件箱：{error}"));
+                return;
+            }
+        };
         for _ in 0..self.profiles.len() {
             self.delivery_cursor %= self.profiles.len();
             let (config, _) = &self.profiles[self.delivery_cursor];
             self.delivery_cursor += 1;
+            if !due.contains(&config.id) {
+                continue;
+            }
             let (Some(imap), Some(auth)) = (self.imap_for(&config.id), self.auth_for(&config.id))
             else {
                 continue;
             };
-            let delivery = match self
-                .db
-                .claim_delivery(config.id.clone(), now_seconds())
-                .await
-            {
+            let delivery = match self.db.claim_delivery(config.id.clone(), now).await {
                 Ok(Some(delivery)) => delivery,
                 Ok(None) => continue,
                 Err(error) => {

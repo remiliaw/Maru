@@ -39,6 +39,10 @@ impl PollSchedule {
         self.interval
     }
 
+    pub fn deadline(&self) -> Instant {
+        self.due
+    }
+
     pub fn is_due(&mut self, now: Instant, wall: SystemTime) -> bool {
         // Wall clock detects suspension even where Instant stops during sleep.
         if wall

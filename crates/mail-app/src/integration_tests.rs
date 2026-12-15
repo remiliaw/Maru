@@ -1,3 +1,5 @@
+mod reader_stress;
+
 use std::{
     rc::Rc,
     sync::mpsc as std_channel,
@@ -17,12 +19,15 @@ use slint::{
 
 type UiEvent = Box<dyn FnOnce() + Send>;
 
-struct TestPlatform(std_channel::Sender<UiEvent>);
+type Surface = Rc<std::cell::OnceCell<Rc<MinimalSoftwareWindow>>>;
+struct TestPlatform(std_channel::Sender<UiEvent>, Surface);
 struct TestProxy(std_channel::Sender<UiEvent>);
 
 impl Platform for TestPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let _ = self.1.set(window.clone());
+        Ok(window)
     }
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
         Some(Box::new(TestProxy(self.0.clone())))
@@ -50,27 +55,19 @@ fn wait_for(events: &std_channel::Receiver<UiEvent>, stage: &str, ready: impl Fn
     }
 }
 
-#[test]
-fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
-    let folder = tempfile::tempdir().unwrap();
-    let fixture_id = folder.path().file_name().unwrap().to_string_lossy();
-    let a = format!("maru-{fixture_id}-a");
-    let b = format!("maru-{fixture_id}-b");
-    let path = folder.path().join("mail.sqlite");
-    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    let db = runtime.block_on(Storage::open(&path)).unwrap();
+fn seed_accounts(runtime: &tokio::runtime::Runtime, db: &Storage, a: &str, b: &str) {
     runtime.block_on(async {
-        for id in [&a, &b] {
+        for id in [a, b] {
             let server = ServerConfig {
                 host: "127.0.0.1".into(),
                 port: 9,
-                username: id.clone(),
+                username: id.to_owned(),
                 tls: TlsMode::Tls,
             };
             let config = AccountConfig {
-                id: id.clone(),
+                id: id.to_owned(),
                 email: format!("{id}@example.test"),
-                display_name: id.clone(),
+                display_name: id.to_owned(),
                 imap: server.clone(),
                 smtp: server,
                 imap_security: TlsMode::Tls,
@@ -80,10 +77,10 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
                 smtp_auto_saves_sent: true,
                 disable_sent_copy: false,
             };
-            db.save_profile(&config, None, id == &a).await.unwrap();
+            db.save_profile(&config, None, id == a).await.unwrap();
             db.save_folder(mail_core::Folder {
                 id: format!("{id}|INBOX"),
-                account_id: id.clone(),
+                account_id: id.to_owned(),
                 remote_name: "INBOX".into(),
                 display_name: "收件箱".into(),
             })
@@ -91,6 +88,18 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
             .unwrap();
         }
     });
+}
+
+#[test]
+fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
+    let folder = tempfile::tempdir().unwrap();
+    let fixture_id = folder.path().file_name().unwrap().to_string_lossy();
+    let a = format!("maru-{fixture_id}-a");
+    let b = format!("maru-{fixture_id}-b");
+    let path = folder.path().join("mail.sqlite");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let db = runtime.block_on(Storage::open(&path)).unwrap();
+    seed_accounts(&runtime, &db, &a, &b);
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute("UPDATE folders SET uid_validity=1", [])
@@ -128,12 +137,26 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
         .unwrap();
 
     let (ui_tx, events) = std_channel::channel();
-    platform::set_platform(Box::new(TestPlatform(ui_tx))).unwrap();
+    platform::set_platform(Box::new(TestPlatform(ui_tx, Rc::default()))).unwrap();
     let window = AppWindow::new().unwrap();
     window.show().unwrap();
     window.on_update_provider(account::update_provider);
     let (commands, rx) = mpsc::channel(16);
     connect(&window, commands.clone());
+    // No backend consumer yet: the burst must use just one of the 16 slots.
+    let queued = rx.len();
+    for width in 901..=1000 {
+        window.invoke_reading_size(width, 625, 1.25);
+    }
+    assert_eq!(rx.len(), queued + 1);
+    // Edits must not crowd out commands. Clearing cancels the pending search.
+    let queued = rx.len();
+    for i in 0..100 {
+        window.invoke_filter_mail(format!("query-{i}").into(), false);
+    }
+    assert_eq!(rx.len(), queued);
+    window.invoke_filter_mail("".into(), false);
+    assert_eq!(rx.len(), queued + 1);
     let weak = window.as_weak();
     let worker =
         thread::spawn(move || runtime.block_on(backend::run_with_storage(weak, rx, db, None)));
@@ -144,6 +167,19 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
     assert_eq!(window.get_selected_account(), a.as_str());
     window.invoke_account_view("".into());
     wait_for(&events, "unified inbox", || {
+        window.get_messages().row_count() == 2
+    });
+    for query in ["missing", "old", "Older reply"] {
+        window.invoke_filter_mail(query.into(), false);
+    }
+    thread::sleep(Duration::from_millis(180));
+    platform::update_timers_and_animations();
+    wait_for(&events, "only the last search term", || {
+        window.get_messages().row_count() == 1
+            && window.get_messages().row_data(0).unwrap().subject == "Older reply"
+    });
+    window.invoke_filter_mail("".into(), false);
+    wait_for(&events, "clear search immediately", || {
         window.get_messages().row_count() == 2
     });
     let newest = window.get_messages().row_data(0).unwrap();
@@ -168,6 +204,32 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
             1000
         );
         assert_eq!(window.get_css_width(), 800.);
+        let selected = window.get_reading().id;
+        window.invoke_reader_suspended(true);
+        wait_for(&events, "suspended reader", || {
+            window.get_page_strips().row_count() == 0
+        });
+        assert_eq!(window.get_page_regions().row_count(), 0);
+        window.invoke_reader_suspended(false);
+        wait_for(&events, "restored reader", || {
+            window.get_page_strips().row_count() > 0
+        });
+        assert_eq!(window.get_reading().id, selected);
+        assert!(window.get_page_regions().iter().any(|op| op.link == 0));
+        for width in 1001..=1100 {
+            window.invoke_reading_size(width, 625, 1.25);
+        }
+        wait_for(&events, "last viewport after resize burst", || {
+            window
+                .get_page_strips()
+                .row_data(0)
+                .is_some_and(|strip| strip.size().width == 1100)
+        });
+        assert_eq!(window.get_css_width(), 880.);
+        window.invoke_reading_size(1000, 625, 1.25);
+        wait_for(&events, "return to original logical width", || {
+            window.get_css_width() == 800.
+        });
         window.invoke_reading_size(1200, 750, 1.5);
         wait_for(&events, "DPI change at constant logical size", || {
             window.get_page_strips().row_data(0).unwrap().size().width == 1200
@@ -194,6 +256,7 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
         assert!(!window.get_reading().text.is_empty());
     }
     let older = window.get_history().row_data(1).unwrap();
+    let cached_page = window.get_messages();
     window.invoke_history_open(older.id.clone());
     wait_for(&events, "open older conversation mail", || {
         window.get_reading().id == older.id && window.get_reading().text == "Older message"
@@ -204,6 +267,7 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
         });
         assert_eq!(window.get_page_regions().row_count(), 0);
     }
+    assert!(window.get_messages() == cached_page);
     assert_eq!(window.get_remote_images_remaining(), 0);
     window.invoke_select_mail(newest.id.clone());
     wait_for(&events, "reopen latest mail", || {
@@ -256,11 +320,22 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
     wait_for(&events, "ungrouped multi-select", || {
         window.get_multi_select() && window.get_messages().row_count() == 3
     });
+    let page = window.get_messages();
     window.invoke_toggle_selection(newest.id.clone());
     wait_for(&events, "selected mail", || {
         window.get_selection_count() == 1
     });
-    assert!(window.get_messages().row_data(0).unwrap().checked);
+    assert!(window.get_messages() == page);
+    assert!(page.row_data(0).unwrap().checked);
+    window.invoke_toggle_selection(newest.id.clone());
+    wait_for(&events, "uncheck without replacing the page", || {
+        window.get_selection_count() == 0
+    });
+    assert!(!page.row_data(0).unwrap().checked);
+    window.invoke_toggle_selection(newest.id.clone());
+    wait_for(&events, "reselect mail", || {
+        window.get_selection_count() == 1
+    });
     window.invoke_batch_mail(0);
     wait_for(&events, "batch failure keeps selection", || {
         window.get_status().contains("1 封失败")
@@ -299,7 +374,25 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
     let link = window.get_draft();
     assert_eq!(link.to, "new@example.test");
     assert_eq!(link.body, "one\ntwo");
-    window.invoke_draft_changed(link);
+    // Check the background timer before closing the editor can force a flush.
+    let mut edited = link;
+    edited.body = "background-save-fixture".into();
+    window.invoke_draft_changed(edited);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let saved: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM drafts WHERE slot=-1 AND payload LIKE '%background-save-fixture%')",
+            [], |row| row.get(0),
+        ).unwrap();
+        if saved {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "draft was not saved while editing"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     window.set_modal(0);
     window.invoke_link_draft();
     wait_for(&events, "reopen saved mailto draft", || {

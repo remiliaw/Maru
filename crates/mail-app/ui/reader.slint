@@ -162,10 +162,18 @@ export component Reader inherits Rectangle {
                 }
                 if root.css-height > 0: Rectangle {
                     width: root.css-width * 1px; height: root.css-height * 1px;
-                    for strip[i] in root.page-strips: Image {
-                        x: 0px; y: i * 1024phx;
-                        width: parent.width; height: strip.height * 1phx;
-                        source: strip; image-fit: fill;
+                    // Only index the image model inside visible delegates.
+                    // Keep a small margin for smooth scrolling at fractional DPI.
+                    for index in root.page-strips.length: Rectangle {
+                        y: index * 256phx;
+                        width: parent.width; height: 256phx;
+                        if self.y + body-scroll.content-y < body-scroll.visible-height + 64phx
+                            && self.y + body-scroll.content-y > -320phx: Image {
+                            source: root.page-strips[index];
+                            x: 0px; y: 0px;
+                            width: parent.width; height: self.source.height * 1phx;
+                            image-fit: fill;
+                        }
                     }
                     for region in root.page-regions: TouchArea {
                         x: region.left * 1px; y: region.top * 1px;

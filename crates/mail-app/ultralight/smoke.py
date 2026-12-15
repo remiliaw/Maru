@@ -10,11 +10,15 @@ binary = "maru-render.exe" if os.name == "nt" else "maru-render"
 helper = pathlib.Path(os.environ.get("MARU_TEST_RENDERER", "target/release/ultralight/" + binary)).resolve()
 
 
-def render(html, scale=1.0, width=444):
+def request(html, scale=1.0, width=444):
     page = html.encode("utf-8")
+    return struct.pack("<3IfI", 2, round(width * scale), round(500 * scale), scale, len(page)) + page
+
+
+def render(html, scale=1.0, width=444):
     return subprocess.run(
         [str(helper)], cwd=helper.parent,
-        input=struct.pack("<3IfI", 2, round(width * scale), round(500 * scale), scale, len(page)) + page,
+        input=request(html, scale, width),
         capture_output=True, timeout=6,
     )
 
@@ -93,3 +97,34 @@ for width in [581, 582]:
     _, w, h, n = struct.unpack_from("<4I", tall.stdout)
     assert h == 10345 and len(tall.stdout) == 16 + n*24 + w*h*4
     assert tall.stdout[16+(w*(h-20)+30)*4:20+(w*(h-20)+30)*4] == bytes((119,51,85,255))
+
+# Reuse must produce the exact same pixels and hit regions as cold starts.
+pages = [('<a data-maru-anchor="0" href="#">first</a>', 1.25),
+         ('<body style="background:blue">second', 1.0)]
+# Exercise variable fonts, TTC faces and fallback after enough distinct
+# families to evict cached mappings on a standard Windows installation.
+fonts = ["Noto Sans SC", "Microsoft YaHei", "Arial", "Segoe UI", "SimSun",
+         "Noto Serif SC", "Consolas", "Calibri", "Times New Roman", "Verdana"]
+def specimen(family):
+    return f'<div style="font:20px {family}">' + "".join(
+        f'<p style="font-weight:{weight}">消息 Abc <i>斜体</i> '
+        '<a data-maru-anchor="1" href="#">Link</a></p>'
+        for weight in (300, 400, 500, 700, 900)) + "</div>"
+
+
+pages.extend((specimen(font), 1.25) for font in fonts)
+pages.extend([pages[2], pages[0]])
+batch = subprocess.run([str(helper), "--reuse"], cwd=helper.parent,
+                       input=b"".join(request(*p) for p in pages),
+                       capture_output=True, check=True, timeout=25)
+offset = 0
+for page in pages:
+    cold = render(*page)
+    cold.check_returncode()
+    if page[1] == 1.25 and "font-weight" in page[0]:
+        assert struct.unpack_from("<4I", cold.stdout)[3] == 5
+    expected = cold.stdout + struct.pack("<I", 3)
+    assert batch.stdout[offset:offset+len(expected)] == expected
+    offset += len(expected)
+assert offset == len(batch.stdout)
+print("Reusable renderer matches isolated renders")

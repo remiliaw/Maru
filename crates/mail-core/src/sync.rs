@@ -43,6 +43,12 @@ pub struct NewUnread {
     pub subject: String,
 }
 
+pub struct OpenedMail {
+    pub mail: ParsedMail,
+    /// A miss saved a new body and may have changed the list preview or thread.
+    pub cache_hit: bool,
+}
+
 #[derive(Clone)]
 pub struct SyncEngine {
     storage: Storage,
@@ -157,6 +163,10 @@ impl SyncEngine {
     /// A cached body can open offline. Uncached bodies are fetched with the
     /// expected UIDVALIDITY and stored before being returned.
     pub async fn open_message(&self, message_id: i64) -> Result<ParsedMail, SyncError> {
+        Ok(self.open_message_with_status(message_id).await?.mail)
+    }
+
+    pub async fn open_message_with_status(&self, message_id: i64) -> Result<OpenedMail, SyncError> {
         open_message(&self.storage, &self.imap, message_id).await
     }
 }
@@ -241,13 +251,16 @@ async fn open_message(
     storage: &Storage,
     source: &impl MailboxSource,
     id: i64,
-) -> Result<ParsedMail, SyncError> {
+) -> Result<OpenedMail, SyncError> {
     let state = storage.body_state(source.account_id(), id).await?;
     if state.account_id != source.account_id() {
         return Err(SyncError::AccountMismatch);
     }
     if let Some(body) = state.body {
-        return Ok(body);
+        return Ok(OpenedMail {
+            mail: body,
+            cache_hit: true,
+        });
     }
     let raw = source
         .raw(&state.remote_name, state.uid, state.validity)
@@ -255,7 +268,10 @@ async fn open_message(
     let mail = tokio::task::spawn_blocking(move || parse_mail(&raw))
         .await
         .map_err(|_| ServiceError::WorkerUnavailable)??;
-    Ok(storage.save_body(source.account_id(), id, mail).await?)
+    Ok(OpenedMail {
+        mail: storage.save_body(source.account_id(), id, mail).await?,
+        cache_hit: false,
+    })
 }
 
 #[cfg(test)]
@@ -331,6 +347,36 @@ mod tests {
             high_uid,
             headers: uids.iter().copied().map(header).collect(),
             flags: vec![],
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual IMAP header batch benchmark"]
+    async fn index_header_batch() {
+        let db = Storage::open(":memory:").await.unwrap();
+        db.save_account("a", "a@example.test", "a").await.unwrap();
+        for run in 0..5 {
+            let folder = run.to_string();
+            db.save_folder(Folder {
+                id: folder.clone(),
+                account_id: "a".into(),
+                display_name: folder.clone(),
+                remote_name: folder.clone(),
+            })
+            .await
+            .unwrap();
+            let state = db.folder_state("a", &folder).await.unwrap();
+            let mut delta = batch(1, 2000, &(1..=2000).collect::<Vec<_>>());
+            for item in &mut delta.headers {
+                item.thread.message_id = Some(format!("{run}-{}@example.test", item.uid));
+            }
+            let start = std::time::Instant::now();
+            db.apply_delta(state, delta).await.unwrap();
+            println!("2,000 headers: {:?}", start.elapsed());
+            assert_eq!(
+                db.folder_state("a", &folder).await.unwrap().uids.len(),
+                2000
+            );
         }
     }
 
@@ -414,12 +460,13 @@ mod tests {
                     (7, 100, false)
                 );
                 let first_id = db.list("account", "inbox", "", 0, 1).await.unwrap()[0].id;
-                let cached = open_message(&db, &source, first_id).await.unwrap();
+                let first = open_message(&db, &source, first_id).await.unwrap();
+                assert!(!first.cache_hit);
+                let cached = first.mail;
                 let reopened = Storage::open(&path).await.unwrap();
-                assert_eq!(
-                    open_message(&reopened, &source, first_id).await.unwrap(),
-                    cached
-                );
+                let again = open_message(&reopened, &source, first_id).await.unwrap();
+                assert!(again.cache_hit);
+                assert_eq!(again.mail, cached);
                 assert_eq!(source.body_fetches.get(), 1);
                 assert_eq!(
                     db.list("account", "inbox", "preferRED plain", 0, 10)

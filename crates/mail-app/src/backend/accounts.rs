@@ -1,5 +1,6 @@
 use super::*;
 use mail_core::BackendCommand as AccountCommand;
+use slint::Model;
 
 impl Backend {
     pub(super) async fn refresh_profiles(&mut self) -> Result<()> {
@@ -7,26 +8,42 @@ impl Backend {
         self.publish_accounts().await
     }
 
+    fn account_label(&self, id: &str) -> &'static str {
+        if self.reauthorize.contains(id) {
+            return "需要重新授权";
+        }
+        match self.account_states.get(id) {
+            Some(SyncStatus::Syncing) => "同步中",
+            Some(SyncStatus::Failed { .. }) => "同步异常",
+            Some(SyncStatus::Idle) => "同步完成",
+            None => "等待同步",
+        }
+    }
+
+    pub(super) fn publish_account_status(&self, id: &str) {
+        let Some(index) = self.profiles.iter().position(|(config, _)| config.id == id) else {
+            return;
+        };
+        let state = self.account_label(id);
+        let id = id.to_owned();
+        post(&self.ui, move |window| {
+            let rows = window.get_account_rows();
+            if let Some(mut row) = rows.row_data(index)
+                && row.id == id.as_str()
+                && row.state != state
+            {
+                row.state = state.into();
+                rows.set_row_data(index, row);
+            }
+        });
+    }
+
     pub(super) async fn publish_accounts(&self) -> Result<()> {
+        let counts = self.db.unread_by_account().await?;
         let mut rows = Vec::with_capacity(self.profiles.len());
         for (config, _) in &self.profiles {
-            let unread: u64 = self
-                .db
-                .folders(&config.id)
-                .await?
-                .iter()
-                .map(|row| u64::from(row.unread))
-                .sum();
-            let state = if self.reauthorize.contains(&config.id) {
-                "需要重新授权"
-            } else {
-                match self.account_states.get(&config.id) {
-                    Some(SyncStatus::Syncing) => "同步中",
-                    Some(SyncStatus::Failed { .. }) => "同步异常",
-                    Some(SyncStatus::Idle) => "同步完成",
-                    None => "等待同步",
-                }
-            };
+            let unread = counts.get(&config.id).copied().unwrap_or_default();
+            let state = self.account_label(&config.id);
             rows.push(AccountRow {
                 id: config.id.as_str().into(),
                 email: config.email.as_str().into(),
@@ -151,7 +168,7 @@ impl Backend {
                 }
             }
         }
-        self.start_sync(true).await;
+        self.start_sync(true);
     }
 
     pub(super) fn imap_for(&self, id: &str) -> Option<ImapClient> {
@@ -271,21 +288,39 @@ impl Backend {
     }
 
     pub(super) async fn account_event(&mut self, event: BackendEvent) {
-        match event {
+        let id = match event {
             BackendEvent::AccountSync {
                 account_id, status, ..
             } => {
-                self.account_states.insert(account_id, status);
+                let completed = matches!(status, SyncStatus::Idle);
+                self.account_states.insert(account_id.clone(), status);
+                if completed {
+                    // Only a successful background sync changes cached messages.
+                    if self.aggregate
+                        || self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.config.id == account_id)
+                    {
+                        self.refresh_or_status().await;
+                    } else if let Err(error) = self.publish_accounts().await {
+                        self.status(format!("无法更新邮箱列表：{error:#}"));
+                    }
+                    return;
+                }
+                account_id
             }
             BackendEvent::ReauthorizationRequired { account_id } => {
-                self.reauthorize.insert(account_id);
+                self.reauthorize.insert(account_id.clone());
+                account_id
             }
             BackendEvent::AccountError {
                 account_id,
                 message,
             } => {
                 self.account_states
-                    .insert(account_id, SyncStatus::Failed { message });
+                    .insert(account_id.clone(), SyncStatus::Failed { message });
+                account_id
             }
             BackendEvent::OAuthProgress { account_id, phase }
                 if self.login.as_ref().is_some_and(|(id, _)| *id == account_id) =>
@@ -302,8 +337,8 @@ impl Backend {
                 return;
             }
             _ => return,
-        }
-        self.refresh_or_status().await;
+        };
+        self.publish_account_status(&id);
     }
 
     pub(super) async fn remove_account(&mut self) -> Result<()> {

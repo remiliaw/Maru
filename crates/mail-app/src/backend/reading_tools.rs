@@ -1,5 +1,6 @@
 use super::*;
 use crate::{HistoryRow, InlineRow, LinkRow};
+use slint::Model;
 pub(super) const HISTORY_PAGE: usize = 80;
 
 fn image_source(image: &InlineImage) -> slint::Image {
@@ -13,6 +14,10 @@ fn image_source(image: &InlineImage) -> slint::Image {
 
 impl Backend {
     pub(super) fn reflow(&mut self) {
+        self.resize_deadline = None;
+        if self.reader_suspended {
+            return;
+        }
         if let (Some(open), Some(id)) = (&self.opened, self.selection)
             && self.viewport.width > 0
             && self.viewport.height > 0
@@ -40,28 +45,25 @@ impl Backend {
             return;
         }
         self.remote_loading = true;
-        let generation = self.remote_generation;
+        let session = Arc::downgrade(&self.reading_session);
         post(&self.ui, |window| {
             window.set_remote_images_loading(true);
             window.set_remote_images_notice(Default::default());
         });
         self.tasks.spawn(async move {
+            let current = session.clone();
             let pictures = tokio::task::spawn_blocking(move || {
-                mail_core::parser::fetch_remote_pictures(&urls)
+                mail_core::parser::fetch_remote_pictures_while(&urls, || {
+                    current.strong_count() != 0
+                })
             })
             .await
             .unwrap_or_default();
-            Completion::RemoteImages {
-                generation,
-                pictures,
-            }
+            Completion::RemoteImages { session, pictures }
         });
     }
 
-    pub(super) fn finish_remote_images(&mut self, generation: u64, pictures: Vec<RemotePicture>) {
-        if generation != self.remote_generation {
-            return;
-        }
+    pub(super) fn finish_remote_images(&mut self, pictures: Vec<RemotePicture>) {
         self.remote_loading = false;
         let Some(opened) = &mut self.opened else {
             post(&self.ui, |window| window.set_remote_images_loading(false));
@@ -73,6 +75,8 @@ impl Backend {
         let remaining = opened.remote_urls.len() as i32;
         let failed = pictures.is_empty();
         if !failed {
+            // Release the previous watch request before mutating shared pixels.
+            self.layout_worker.cancel();
             let cached = Arc::make_mut(&mut opened.remote_pixels);
             cached.retain(|old| !pictures.iter().any(|new| new.url == old.url));
             cached.extend(pictures);
@@ -90,7 +94,9 @@ impl Backend {
             window.set_remote_images_loading(false);
             window.set_remote_images_notice(notice.into());
         });
-        self.reflow();
+        if !failed {
+            self.reflow();
+        }
     }
 
     pub(super) fn publish_reading_tools(&self) {
@@ -104,6 +110,29 @@ impl Backend {
             })
             .collect::<Vec<_>>();
         let images = mail.inline_images.clone();
+        let update_history = self.history_update();
+        post(&self.ui, move |window| {
+            let images = images
+                .iter()
+                .filter_map(|image| {
+                    if !image.is_valid() {
+                        return None;
+                    }
+                    let thumb = image_source(image);
+                    Some(InlineRow {
+                        id: image.part.to_string().into(),
+                        label: image.label.as_str().into(),
+                        thumb,
+                    })
+                })
+                .collect();
+            window.set_inline_images(model(images));
+            window.set_links(model(links));
+            update_history(window);
+        });
+    }
+
+    fn history_update(&self) -> impl FnOnce(AppWindow) + Send + use<> {
         let history = if self.history.len() > 1 || self.history_offset > 0 {
             self.history
                 .iter()
@@ -126,27 +155,11 @@ impl Backend {
         };
         let more = self.history_more;
         let back = self.history_offset > 0;
-        post(&self.ui, move |window| {
-            let images = images
-                .iter()
-                .filter_map(|image| {
-                    if !image.is_valid() {
-                        return None;
-                    }
-                    let thumb = image_source(image);
-                    Some(InlineRow {
-                        id: image.part.to_string().into(),
-                        label: image.label.as_str().into(),
-                        thumb,
-                    })
-                })
-                .collect();
-            window.set_inline_images(model(images));
-            window.set_links(model(links));
+        move |window| {
             window.set_history(model(history));
             window.set_history_more(more);
             window.set_history_back(back);
-        });
+        }
     }
 
     pub(super) fn open_history(&mut self, id: i64) {
@@ -185,7 +198,7 @@ impl Backend {
                 self.history_more = page.len() > HISTORY_PAGE;
                 self.history_offset = offset;
                 self.history = page.into_iter().take(HISTORY_PAGE).collect();
-                self.publish_reading_tools();
+                post(&self.ui, self.history_update());
             }
             Err(error) => self.status(error.to_string()),
         }
@@ -245,20 +258,33 @@ impl Backend {
         });
     }
 
-    pub(super) async fn toggle_batch_selection(&mut self, id: i64) {
+    pub(super) fn toggle_batch_selection(&mut self, id: i64) {
         if !self.multi_select || self.mutating {
             return;
         }
-        if self.batch_selection.remove(&id).is_none()
-            && let Some((account, _)) = self.owners.get(&id)
-        {
+        let Some(index) = self.page.iter().position(|item| item.header.id == id) else {
+            return;
+        };
+        let checked = self.batch_selection.remove(&id).is_none();
+        if checked {
             if self.batch_selection.len() >= MAX_BATCH {
                 self.status("一次最多选择 500 封邮件");
                 return;
             }
-            self.batch_selection.insert(id, account.clone());
+            self.batch_selection
+                .insert(id, self.page[index].account_id.clone());
         }
-        self.refresh_or_status().await;
+        let count = self.batch_selection.len() as i32;
+        post(&self.ui, move |window| {
+            let messages = window.get_messages();
+            if let Some(mut row) = messages.row_data(index)
+                && row.id == id.to_string().as_str()
+            {
+                row.checked = checked;
+                messages.set_row_data(index, row);
+            }
+            window.set_selection_count(count);
+        });
     }
 
     pub(super) fn start_batch(&mut self, action: BatchAction) {

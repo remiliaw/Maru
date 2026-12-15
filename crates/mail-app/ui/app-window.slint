@@ -92,6 +92,8 @@ export component AppWindow inherits Window {
     in property <string> render-notice;
     in property <float> css-height;
     in property <float> css-width;
+    callback reader-suspended(bool);
+    changed minimized => { root.reader-suspended(root.minimized); }
     callback reading-size(int, int, float);
     in property <int> remote-images-remaining;
     in property <bool> remote-images-loading;

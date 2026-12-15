@@ -2,7 +2,13 @@
 
 Maru 是使用 Rust、Slint 和 Fluent 控件的桌面邮箱。文件夹和邮件列表缓存在 SQLite 中，断网后仍可阅读已下载的邮件。
 
-正文统一由 Ultralight 2.0.0-beta.3 离屏渲染。HTML 经过清洗，纯文本转义后保留换行与缩进。远程图片默认拦截，只有用户确认后，Maru 才会为当前邮件加载受限的 HTTPS 图片。辅助进程禁用 JavaScript，按实际屏幕缩放比例绘制，将位图和链接位置经管道返回后退出。长邮件分段输出，链接仍由 Maru 确认。位图中的文字暂不支持直接选中复制。
+正文统一由 Ultralight 2.0.0-beta.3 离屏渲染。HTML 经过清洗，纯文本转义后保留换行与缩进。远程图片默认拦截，只有用户确认后，Maru 才会为当前邮件加载受限的 HTTPS 图片。辅助进程禁用 JavaScript，按实际屏幕缩放比例绘制，经管道返回位图和链接位置。长邮件分段绘制，链接仍由 Maru 确认。位图中的文字暂不支持直接选中复制。
+
+阅读器按 256 行物理像素分段保存整页。后台对纯色像素块做无损压缩，压缩收益小的图片段保留原始像素。Slint 只为可见部分及上下各 64 物理像素的预加载区域创建图片。滚动时从内存恢复对应段，无需重新排版或将正文写入临时文件。
+
+Windows 阅读器使用系统选择的字体和字形索引，通过只读文件映射让多个字重共享同一份字体数据。映射缓存最多保留 8 个文件，超过 64 MiB 或无法映射的字体沿用平台加载方式。更新这项功能需要重新构建并替换 `ultralight/maru-render.exe`。
+
+连续切换时，阅读器使用同一辅助进程完成最多 16 次排版。每次都新建非持久会话和视图，完成后移除当前文档并请求引擎释放内存。空闲 3 秒、离线 HTML 超过 2 MiB 或位图超过 3,145,728 像素时结束辅助进程。最小化或关闭到托盘时释放正文位图和链接区域，重新显示时根据当前邮件重新排版。
 
 超出清洗限制时，Maru 会把可读文本交给同一引擎。辅助程序缺失、排版超过 5 秒、整页超过 12,582,912 物理像素或渲染失败时，阅读区会提示原因并显示可读文本。复杂邮件仍可在浏览器中查看原版。
 
@@ -38,14 +44,27 @@ cmake -S crates/mail-app/ultralight -B target/renderer-build -DCMAKE_PREFIX_PATH
 cmake --build target/renderer-build --config Release
 ```
 
-Windows 发布目录准备好后，可在项目根目录运行以下测试。默认工作区测试覆盖辅助程序缺失的处理，指定测试程序后还会验证 HTML、纯文本、主题和缩放切换。
+Windows 发布目录准备好后，可在项目根目录运行以下测试。默认工作区测试覆盖辅助程序缺失的处理，指定测试程序后还会验证 HTML、纯文本、主题和缩放切换、阅读器挂起与恢复。
 
 ```powershell
 python crates/mail-app/ultralight/smoke.py
+cargo test -p mail-app --locked reader_scroll_loads -- --ignored
 $env:MARU_TEST_RENDERER = (Resolve-Path target/release/ultralight/maru-render.exe).Path
 cargo test -p mail-app --locked aggregate_reply
 Remove-Item Env:MARU_TEST_RENDERER
 ```
+
+### 连续阅读测试
+
+在 Windows 上先构建 Ultralight 阅读器并关闭 Maru，然后从仓库根目录用 PowerShell 7 运行以下脚本。
+
+```powershell
+./crates/mail-app/ultralight/measure-reader.ps1
+```
+
+脚本使用 Release 测试程序、临时 SQLite 邮箱和 Slint 软件绘制窗口，依次打开 20 封纯文本、20 封短图文和 20 封长图文。每封邮件均经实际 Ultralight 辅助进程排版。每次运行的帧耗时、错误日志和工作集采样保存在 `target/reader-run-*/` 下。
+
+`working-set.csv` 中 `time` 为毫秒，`frame` 为最近完成的帧号，60 包含保留最后一封邮件的 3.4 秒观察期，61 代表清空阅读区后的观察阶段。`helperId` 为采样时的辅助进程编号，0 表示未检测到。`main`、`helper` 和 `combined` 分别记录测试主进程、辅助进程和二者合计工作集，单位为字节。`privateBytes` 只记录主进程私有内存。采样可能漏掉瞬时峰值，相加也可能重复计算共享页。测试不包含真实邮箱网络延迟和桌面合成器开销。
 
 ## 首次使用
 

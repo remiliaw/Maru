@@ -36,6 +36,9 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
             if let Some(window) = ui.upgrade() {
                 window.set_status(message.into());
                 match error.into_inner() {
+                    BackendCommand::ReadingSize(pending) => {
+                        pending.take();
+                    }
                     BackendCommand::Send(_) => {
                         window.set_sending(false);
                         window.set_send_notice(message.into());
@@ -56,8 +59,23 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
     let handlers = bind.clone();
     window.on_choose_folder(move |id| handlers(BackendCommand::Folder(id.into())));
     let handlers = bind.clone();
+    // Coalesce edits before they consume backend queue slots. Clearing the
+    // search or changing the unread filter should still take effect immediately.
+    let search_timer = slint::Timer::default();
+    let unread_filter = std::cell::Cell::new(false);
     window.on_filter_mail(move |query, unread| {
-        handlers(BackendCommand::Filter(query.into(), unread))
+        let filter_changed = unread_filter.replace(unread) != unread;
+        if query.is_empty() || filter_changed {
+            search_timer.stop();
+            handlers(BackendCommand::Filter(query.into(), unread));
+        } else {
+            let send = handlers.clone();
+            search_timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(150),
+                move || send(BackendCommand::Filter(query.as_str().to_owned(), unread)),
+            );
+        }
     });
     let handlers = bind.clone();
     window.on_mail_page(move |direction| handlers(BackendCommand::Page(direction)));
@@ -72,7 +90,14 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
         }
     });
     let handlers = bind.clone();
-    window.on_reading_size(move |w, h, scale| handlers(BackendCommand::ReadingSize(w, h, scale)));
+    window.on_reader_suspended(move |hidden| handlers(BackendCommand::ReaderSuspended(hidden)));
+    let handlers = bind.clone();
+    let pending = std::sync::Arc::new(backend::PendingSize::default());
+    window.on_reading_size(move |w, h, scale| {
+        if pending.update(w, h, scale) {
+            handlers(BackendCommand::ReadingSize(pending.clone()));
+        }
+    });
     let handlers = bind.clone();
     window.on_reading_theme_changed(move |dark| handlers(BackendCommand::ReadingTheme(dark)));
     bind(BackendCommand::ReadingTheme(window.get_reading_dark()));
@@ -219,6 +244,7 @@ fn configure_tray(window: &AppWindow) -> Result<MaruTray> {
             #[cfg(windows)]
             icon::apply_taskbar(&window);
             window.window().set_minimized(false);
+            window.invoke_reader_suspended(false);
         }
     });
     let weak = window.as_weak();
@@ -232,10 +258,9 @@ fn configure_tray(window: &AppWindow) -> Result<MaruTray> {
     });
     let weak = window.as_weak();
     window.window().on_close_requested(move || {
-        if weak
-            .upgrade()
-            .is_none_or(|window| !window.get_keep_in_tray())
-        {
+        if let Some(window) = weak.upgrade().filter(|w| w.get_keep_in_tray()) {
+            window.invoke_reader_suspended(true);
+        } else {
             let _ = slint::quit_event_loop();
         }
         CloseRequestResponse::HideWindow

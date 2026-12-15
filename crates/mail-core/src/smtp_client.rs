@@ -443,7 +443,9 @@ fn build_message(
         if !metadata.is_file() || metadata.len() != file.size_bytes {
             return Err(ServiceError::AttachmentChanged);
         }
-        let mut bytes = Vec::new();
+        // attachment_total has bounded the size. Leave room for the extra
+        // byte that detects growth between the metadata check and the read.
+        let mut bytes = Vec::with_capacity(file.size_bytes as usize + 1);
         handle
             .take(file.size_bytes + 1)
             .read_to_end(&mut bytes)

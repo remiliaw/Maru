@@ -8,24 +8,92 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <mutex>
+#include <windows.h>
 #endif
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace ultralight;
 
-// One process per frame. Only the two runtime resources and the current
+#ifdef _WIN32
+// AppCore resolves the installed font and face. Sharing its read-only file
+// avoids a heap copy per weight when a variable font backs several styles.
+static RefPtr<Buffer> map_font(const std::wstring& wide) {
+  HANDLE file = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return nullptr;
+  LARGE_INTEGER size{};
+  HANDLE mapping = nullptr;
+  if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= 64 * 1024 * 1024)
+    mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  CloseHandle(file);
+  if (!mapping) return nullptr;
+  void* data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size.QuadPart);
+  CloseHandle(mapping);
+  if (!data) return nullptr;
+  auto buffer = Buffer::Create(data, size.QuadPart, nullptr,
+                               [](void*, void* ptr) { UnmapViewOfFile(ptr); });
+  if (!buffer) UnmapViewOfFile(data);
+  return buffer;
+}
+
+class MappedFonts final : public FontLoader {
+  FontLoader* const base = GetPlatformFontLoader();
+  std::mutex lock;
+  std::map<std::wstring, RefPtr<Buffer>> buffers;
+
+ public:
+  String fallback_font() const override { return base->fallback_font(); }
+
+  String fallback_font_for_characters(const String& s, int weight, bool italic) const override {
+    return base->fallback_font_for_characters(s, weight, italic);
+  }
+
+  RefPtr<FontFile> Load(const String& family, int weight, bool italic) override {
+    auto font = base->Load(family, weight, italic);
+    if (!font || font->is_in_memory()) return font;
+
+    // Only use absolute paths returned by the platform loader, never CSS text.
+    const auto path = font->filepath().utf16();
+    if (path.length() < 4 || path.data()[1] != ':' || path.data()[2] != '\\') return font;
+    std::wstring key(path.data(), path.data() + path.length());
+    if (key.find(L'\0') != std::wstring::npos) return font;
+
+    RefPtr<Buffer> buffer;
+    {
+      std::lock_guard guard(lock);
+      auto it = buffers.find(key);
+      if (it != buffers.end()) {
+        buffer = it->second;
+      } else {
+        buffer = map_font(key);
+        if (!buffer) return font;
+        // Live faces retain their own reference even after cache eviction.
+        if (buffers.size() >= 8) buffers.clear();
+        buffers.emplace(key, buffer);
+      }
+    }
+    auto mapped = FontFile::Create(buffer, font->face_index());
+    return mapped ? mapped : font;
+  }
+};
+#endif
+
+// Only the two runtime resources and the current
 // message's approved, decoded bitmaps are visible to the document.
 class Assets final : public FileSystem {
  public:
+  std::string document;
   std::map<std::string, RefPtr<Buffer>> files;
   bool FileExists(const String& path) override {
     return files.contains(path.utf8().data());
   }
   String GetFileMimeType(const String& path) override {
-    return std::string(path.utf8().data()) == "mail.html" ? "text/html" : "application/octet-stream";
+    return std::string(path.utf8().data()) == document ? "text/html" : "application/octet-stream";
   }
   String GetFileCharset(const String&) override { return "utf-8"; }
   RefPtr<Buffer> OpenFile(const String& path) override {
@@ -51,49 +119,33 @@ static bool allowed(int w, int h) {
   return w > 0 && h > 0 && w <= 4096 && h <= 16384 && w * h <= 12 * 1024 * 1024;
 }
 
-int main() {
-#ifdef _WIN32
-  _setmode(_fileno(stdin), _O_BINARY);
-  _setmode(_fileno(stdout), _O_BINARY);
-#endif
-  if (number() != 2) return 2;
+static int render(const RefPtr<Renderer>& renderer, Assets& assets, unsigned seq) {
   int w = number(), h = number();
   const double scale = std::bit_cast<float>(number());
   if (!(scale >= 0.5 && scale <= 8.0)) return 2;
   unsigned length = number();
   if (!allowed(w,h) || !length || length > 12 * 1024 * 1024) return 2;
-  // Keep storage alive and unmodified until the view, renderer and assets are gone.
-  std::string html = R"(<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>::-webkit-scrollbar{display:none}html{font-family:'Noto Sans SC','Microsoft YaHei',sans-serif}</style>)";
+  auto storage = std::make_unique<std::string>(R"(<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>::-webkit-scrollbar{display:none}html{font-family:'Noto Sans SC','Microsoft YaHei',sans-serif}</style>)");
+  auto& html = *storage;
   const auto offset = html.size();
   html.resize(offset + length);
   if (fread(html.data() + offset, 1, length, stdin) != length) return 2;
-  Assets assets;
-  assets.files.emplace("mail.html", Buffer::Create(html.data(), html.size(), nullptr, nullptr));
-  auto disk = GetPlatformFileSystem("./assets/");
-  for (auto name : {"resources/icudt67l.dat", "resources/cacert.pem"}) {
-    auto resource = disk->OpenFile(name);
-    if (!resource) return 3;
-    assets.files.emplace(name, resource);
-  }
-  Config cfg;
-  cfg.memory_profile = MemoryProfile::LowMemory;
-  cfg.memory_cache_size = 4 * 1024 * 1024;
-  cfg.num_renderer_threads = 1;
-  cfg.page_settle_delay = 0.04;
-  Platform::instance().set_config(cfg);
-  Platform::instance().set_file_system(&assets);
-  Platform::instance().set_font_loader(GetPlatformFontLoader());
-  auto renderer = Renderer::Create();
-
+  auto buffer = Buffer::Create(html.data(), html.size(), storage.get(),
+      [](void* owner, void*) { delete static_cast<std::string*>(owner); });
+  if (!buffer) return 3;
+  storage.release(); // The engine may hold a reference beyond the view lifetime.
+  const auto name = "maru-" + std::to_string(seq);
+  assets.document = name + ".html";
+  assets.files.emplace(assets.document, buffer);
   ViewConfig options;
   options.enable_javascript = false;
   options.allow_universal_access_from_file_urls = false;
   options.enable_images = true;
   options.is_accelerated = false;
   options.initial_device_scale = scale;
-  auto session = renderer->CreateSession(false, "maru");
+  auto session = renderer->CreateSession(false, name.c_str());
   auto view = renderer->CreateView(w, h, options, session);
-  view->LoadURL("file:///mail.html");
+  view->LoadURL(("file:///" + assets.document).c_str());
   auto draw = [&] {
     renderer->Update();
     renderer->RefreshDisplay(0);
@@ -125,9 +177,7 @@ int main() {
     int height = extent(h, root.scrollHeight(), root.clientHeight());
     if (!allowed(width, height)) return 6;
     page_height = height;
-    int surface_height = height;
-    if (width * height > 3 * 1024 * 1024)
-      surface_height = (std::min)(height, (std::max)(viewport_height, 2 * 1024 * 1024 / width));
+    int surface_height = (std::min)(height, (std::max)(viewport_height, 768 * 1024 / width));
     if (width == w && surface_height == h) break;
     if (pass == 2) return 6;
     w = width; h = surface_height;
@@ -156,8 +206,18 @@ int main() {
     if (written > 0) {
       // Overlap to absorb rounding at fractional DPI and the final scroll clamp.
       auto window = doc.defaultView();
-      window.scrollTo(0, (written - 8) / scale);
+      // Align to four CSS pixels for the common quarter-step DPI factors.
+      view->surface()->ClearDirtyBounds();
+      window.scrollTo(0, 4 * std::floor((written - 8) / (4 * scale)));
+      // Scrolling can complete before the next display refresh. Never
+      // copy the preceding strip while waiting for a new surface.
+      view->set_needs_paint(true);
       draw();
+      for (int retry = 0; view->surface()->dirty_bounds().IsEmpty(); ++retry) {
+        if (retry >= 50) return 7;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        draw();
+      }
       top = int(std::round(window.scrollY() * scale));
       // WebKit exposes a whole CSS-pixel scroll offset. Align the last
       // partial strip with the bottom edge despite fractional DPI rounding.
@@ -179,4 +239,48 @@ int main() {
     }
   }
   return 0;
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
+  const bool reuse = argc == 2 && std::string(argv[1]) == "--reuse";
+  Assets assets;
+  auto disk = GetPlatformFileSystem("./assets/");
+  for (auto name : {"resources/icudt67l.dat", "resources/cacert.pem"}) {
+    auto resource = disk->OpenFile(name);
+    if (!resource) return 3;
+    assets.files.emplace(name, resource);
+  }
+  Config cfg;
+  cfg.memory_profile = MemoryProfile::LowMemory;
+  cfg.memory_cache_size = 1024 * 1024;
+  cfg.override_ram_size = 256 * 1024 * 1024;
+  cfg.num_renderer_threads = 1;
+  cfg.page_settle_delay = 0.04;
+  Platform::instance().set_config(cfg);
+  Platform::instance().set_file_system(&assets);
+#ifdef _WIN32
+  MappedFonts fonts;
+  Platform::instance().set_font_loader(&fonts);
+#else
+  Platform::instance().set_font_loader(GetPlatformFontLoader());
+#endif
+  auto renderer = Renderer::Create();
+
+  for (unsigned seq = 1; ; ++seq) {
+    uint32_t version;
+    if (fread(&version, 4, 1, stdin) != 1) return seq > 1 && feof(stdin) ? 0 : 2;
+    if (version != 2) return 2;
+    int result = render(renderer, assets, seq);
+    if (result || !reuse) return result;
+    assets.files.erase(assets.document);
+    renderer->Update();
+    renderer->PurgeMemory();
+    // A single-shot v2 helper instead signals EOF after the bitmap.
+    const uint32_t ready = 3;
+    if (!fwrite(&ready, 4, 1, stdout) || fflush(stdout)) return 8;
+  }
 }

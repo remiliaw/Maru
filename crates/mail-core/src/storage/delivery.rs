@@ -234,6 +234,25 @@ impl Storage {
         .await
     }
 
+    /// Read-only hint for the scheduler. Include expired leases so interrupted
+    /// SMTP sends and Sent copies still go through recovery in claim_delivery.
+    pub async fn due_delivery_accounts(
+        &self,
+        now: i64,
+    ) -> Result<std::collections::HashSet<String>> {
+        self.call(move |db| {
+            let mut statement = db.prepare(
+                "SELECT id FROM accounts WHERE EXISTS (
+                     SELECT 1 FROM outbox WHERE account_id=accounts.id
+                     AND state IN ('pending','retry','sent_copy','sending','copying') AND due<=?1
+                 )",
+            )?;
+            let rows = statement.query_map([now], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     pub async fn claim_delivery(&self, account: String, now: i64) -> Result<Option<Delivery>> {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -398,6 +417,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+        assert!(db.due_delivery_accounts(0).await.unwrap().is_empty());
         let prepared = PreparedMail {
             message_id: "<fixture@example.test>".into(),
             reverse_path: Some("sender@example.test".into()),
@@ -414,6 +434,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            db.due_delivery_accounts(0).await.unwrap(),
+            ["sender".to_owned()].into()
+        );
         assert!(db.draft("recipient".into()).await.unwrap().is_none());
         assert_eq!(
             db.draft("sender".into()).await.unwrap().as_deref(),
@@ -498,7 +522,26 @@ mod tests {
 
             let db = Storage::open(&path).await.unwrap();
             assert!(db.claim_delivery(account(), 19).await.unwrap().is_none());
+            assert!(db.due_delivery_accounts(19).await.unwrap().is_empty());
+            assert!(
+                db.due_delivery_accounts(20)
+                    .await
+                    .unwrap()
+                    .contains("account")
+            );
             let next = db.claim_delivery(account(), 20).await.unwrap().unwrap();
+            assert!(
+                db.due_delivery_accounts(20 + LEASE_SECONDS - 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                db.due_delivery_accounts(20 + LEASE_SECONDS)
+                    .await
+                    .unwrap()
+                    .contains("account")
+            );
             assert_eq!(next.mail.mime, first.mail.mime);
             assert_eq!(next.mail.message_id, first.mail.message_id);
             assert!(
@@ -515,6 +558,7 @@ mod tests {
                 db.retry_delivery(account(), id, false).await,
                 Err(StorageError::Stale)
             ));
+            assert!(db.due_delivery_accounts(400).await.unwrap().is_empty());
             db.retry_delivery(account(), id, true).await.unwrap();
             assert_eq!(
                 db.claim_delivery(account(), 400)
@@ -534,6 +578,12 @@ mod tests {
                 Err(StorageError::Stale)
             ));
             db.delivery_accepted("account", id, true).await.unwrap();
+            assert!(
+                db.due_delivery_accounts(400)
+                    .await
+                    .unwrap()
+                    .contains("account")
+            );
             assert_eq!(
                 db.draft(account()).await.unwrap().as_deref(),
                 Some("new draft")
@@ -569,7 +619,14 @@ mod tests {
                     .stage,
                 DeliveryStage::SentCopy
             );
+            assert!(
+                db.due_delivery_accounts(401 + LEASE_SECONDS)
+                    .await
+                    .unwrap()
+                    .contains("account")
+            );
             db.delivery_copied("account", id).await.unwrap();
+            assert!(db.due_delivery_accounts(999).await.unwrap().is_empty());
             assert_eq!(
                 db.outbox(account()).await.unwrap()[0].state,
                 OutboxState::Done

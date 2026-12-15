@@ -3,7 +3,7 @@ use std::{
     env,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime},
 };
 
@@ -41,8 +41,28 @@ mod css_layout;
 mod delivery;
 mod reading_tools;
 
+/// The UI overwrites the pending dimensions until the backend takes them.
+/// Only the empty-to-full transition needs a slot in the command queue.
+#[derive(Default)]
+pub struct PendingSize(Mutex<Option<(i32, i32, f32)>>);
+
+impl PendingSize {
+    pub fn update(&self, width: i32, height: i32, scale: f32) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((width, height, scale))
+            .is_none()
+    }
+
+    pub fn take(&self) -> Option<(i32, i32, f32)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 pub enum BackendCommand {
-    ReadingSize(i32, i32, f32),
+    ReaderSuspended(bool),
+    ReadingSize(Arc<PendingSize>),
     ReadingTheme(bool),
     Activation(Option<crate::mailto::Activation>),
     ModalChanged(i32),
@@ -100,6 +120,7 @@ enum Completion {
     },
     Opened {
         id: i64,
+        session: Weak<()>,
         result: Box<Result<RenderedMail>>,
     },
     Mutated {
@@ -113,7 +134,7 @@ enum Completion {
         result: Result<()>,
     },
     RemoteImages {
-        generation: u64,
+        session: Weak<()>,
         pictures: Vec<RemotePicture>,
     },
     Picked(Result<Vec<OutgoingAttachment>>),
@@ -123,6 +144,7 @@ enum Completion {
 const PAGE: u32 = 80;
 
 struct RenderedMail {
+    cache_hit: bool,
     markup: mail_core::parser::LayoutMarkup,
     mail: ParsedMail,
     links: Vec<MailLink>,
@@ -167,23 +189,26 @@ impl Draft {
             && self.attachments.is_empty()
             && self.forward.is_none()
     }
-}
 
-impl From<DraftForm> for Draft {
-    fn from(value: DraftForm) -> Self {
-        Self {
-            to: value.to.into(),
-            cc: value.cc.into(),
-            subject: value.subject.into(),
-            body: value.body.into(),
-            reply_id: value.reply_id.into(),
-            markdown: value.markdown,
-            references: vec![],
-            forward: None,
-            sender_id: value.sender_id.into(),
-            delivery_pending: false,
-            attachments: Vec::new(),
+    // Only the editable fields come from Slint. Keep attachment and thread
+    // metadata in place, and reuse each String allocation while typing.
+    fn update_form(&mut self, form: DraftForm) -> bool {
+        let mut changed = self.markdown != form.markdown;
+        self.markdown = form.markdown;
+        for (field, value) in [
+            (&mut self.to, form.to),
+            (&mut self.cc, form.cc),
+            (&mut self.subject, form.subject),
+            (&mut self.body, form.body),
+            (&mut self.reply_id, form.reply_id),
+            (&mut self.sender_id, form.sender_id),
+        ] {
+            if field.as_str() != value.as_str() {
+                value.as_str().clone_into(field);
+                changed = true;
+            }
         }
+        changed
     }
 }
 
@@ -228,7 +253,7 @@ struct OpenedActions {
     thread: mail_core::mail_headers::ThreadHeaders,
     to_addresses: Vec<String>,
     cc_addresses: Vec<String>,
-    text: String,
+    text: slint::SharedString,
     links: Vec<MailLink>,
     inline_images: Arc<Vec<InlineImage>>,
     remote_pixels: Arc<Vec<RemotePicture>>,
@@ -236,8 +261,10 @@ struct OpenedActions {
 }
 
 struct Backend {
+    reader_suspended: bool,
     layout_worker: css_layout::Worker,
     viewport: css_layout::Viewport,
+    resize_deadline: Option<tokio::time::Instant>,
     reading_dark: bool,
     ui: slint::Weak<AppWindow>,
     db: Storage,
@@ -257,9 +284,10 @@ struct Backend {
     history_more: bool,
     history_offset: u32,
     approved_link: Option<String>,
-    remote_generation: u64,
+    // Only the backend owns the session. Old work cannot keep a reading alive.
+    reading_session: Arc<()>,
     remote_loading: bool,
-    owners: HashMap<i64, (String, String)>,
+    page: Vec<InboxItem>,
     selection_owner: Option<(String, String)>,
     settings_account: Option<String>,
     login: Option<(String, Option<oneshot::Sender<()>>)>,
@@ -270,7 +298,6 @@ struct Backend {
     query: String,
     unread: bool,
     offset: u32,
-    headers: Vec<CachedHeader>,
     selection: Option<i64>,
     opened: Option<OpenedActions>,
     open_task: Option<tokio::task::AbortHandle>,
@@ -322,8 +349,10 @@ pub(super) async fn run_with_storage(
         .with_oauth_env_file(oauth_env_file);
     let mut account_events = accounts.subscribe();
     let mut backend = Backend {
+        reader_suspended: false,
         layout_worker: css_layout::Worker::default(),
         viewport: css_layout::Viewport::default(),
+        resize_deadline: None,
         reading_dark: false,
         ui,
         db,
@@ -343,9 +372,9 @@ pub(super) async fn run_with_storage(
         history_more: false,
         history_offset: 0,
         approved_link: None,
-        remote_generation: 0,
+        reading_session: Arc::new(()),
         remote_loading: false,
-        owners: HashMap::new(),
+        page: Vec::new(),
         selection_owner: None,
         settings_account: None,
         login: None,
@@ -356,7 +385,6 @@ pub(super) async fn run_with_storage(
         query: String::new(),
         unread: false,
         offset: 0,
-        headers: vec![],
         selection: None,
         opened: None,
         open_task: None,
@@ -376,10 +404,30 @@ pub(super) async fn run_with_storage(
     if let Err(error) = backend.restore().await {
         backend.status(format!("无法恢复账号：{error:#}"));
     }
-    let mut timer = tokio::time::interval(Duration::from_millis(550));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_check = tokio::time::Instant::now();
     loop {
+        // Keep sleep/resume detection below PollSchedule's 10 s wall-clock gap.
+        // Use absolute deadlines so frequent UI commands cannot postpone a save.
+        let dirty = backend.composer.as_ref().is_some_and(|c| c.draft_dirty);
+        let mut check = last_check
+            + if dirty {
+                Duration::from_millis(550)
+            } else {
+                Duration::from_secs(5)
+            };
+        if !backend.sending && !backend.profiles.is_empty() {
+            check = check.min(backend.next_delivery);
+        }
+        if backend.active.is_some() && !backend.syncing && !backend.mutating {
+            check = check.min(backend.poll.deadline());
+        }
+        let resize = backend.resize_deadline;
         tokio::select! {
+            _ = async {
+                if let Some(deadline) = resize {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if resize.is_some() => backend.reflow(),
             event = account_events.recv() => {
                 if let Ok(event) = event { backend.account_event(event).await; }
             }
@@ -390,11 +438,12 @@ pub(super) async fn run_with_storage(
             finished = backend.tasks.join_next(), if !backend.tasks.is_empty() => {
                 if let Some(Ok(finished)) = finished { backend.finish(finished).await; }
             },
-            _ = timer.tick() => {
+            _ = tokio::time::sleep_until(check) => {
                 if let Err(error) = backend.flush_draft().await { backend.status(format!("草稿保存失败：{error:#}")); }
                 backend.start_delivery().await;
-                if backend.poll.is_due(tokio::time::Instant::now(), SystemTime::now()) {
-                    backend.start_sync(backend.discover_on_poll).await;
+                last_check = tokio::time::Instant::now();
+                if backend.poll.is_due(last_check, SystemTime::now()) {
+                    backend.start_sync(backend.discover_on_poll);
                 }
             }
         }
@@ -514,7 +563,25 @@ fn subject(header: &CachedHeader) -> &str {
 impl Backend {
     async fn handle(&mut self, command: BackendCommand) {
         match command {
-            BackendCommand::ReadingSize(w, h, scale) => {
+            BackendCommand::ReaderSuspended(hidden) => {
+                if self.reader_suspended != hidden {
+                    self.reader_suspended = hidden;
+                    if hidden {
+                        self.resize_deadline = None;
+                        self.layout_worker.suspend();
+                        post(&self.ui, |window| {
+                            window.set_page_strips(Default::default());
+                            window.set_page_regions(Default::default());
+                        });
+                    } else {
+                        self.reflow();
+                    }
+                }
+            }
+            BackendCommand::ReadingSize(pending) => {
+                let Some((w, h, scale)) = pending.take() else {
+                    return;
+                };
                 if !(0.5..=8.0).contains(&scale) {
                     return;
                 }
@@ -524,8 +591,18 @@ impl Backend {
                     scale,
                 };
                 if size != self.viewport {
-                    self.viewport = size;
-                    self.reflow();
+                    let previous = std::mem::replace(&mut self.viewport, size);
+                    if self.opened.is_some() && previous.scale == scale {
+                        // Keep the last frame while dragging. Invalidate in-flight work
+                        // once and only launch a helper after the last resize event.
+                        if self.resize_deadline.is_none() {
+                            self.layout_worker.invalidate_size();
+                        }
+                        self.resize_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(60));
+                    } else {
+                        self.reflow();
+                    }
                 }
             }
             BackendCommand::ReadingTheme(dark) => {
@@ -538,6 +615,7 @@ impl Backend {
                 post(&self.ui, |window| {
                     let _ = window.show();
                     window.window().set_minimized(false);
+                    window.invoke_reader_suspended(false);
                 });
                 if let Some(value) = value {
                     if self.pending_links.len() < 8 {
@@ -563,15 +641,15 @@ impl Backend {
             BackendCommand::ThreadView(grouped) => {
                 self.threaded = grouped;
                 self.offset = 0;
-                self.refresh_or_status().await;
+                self.refresh_list().await;
             }
             BackendCommand::MultiSelect(enabled) => {
                 self.multi_select = enabled;
                 self.batch_selection.clear();
                 self.offset = 0;
-                self.refresh_or_status().await;
+                self.refresh_list().await;
             }
-            BackendCommand::ToggleSelection(id) => self.toggle_batch_selection(id).await,
+            BackendCommand::ToggleSelection(id) => self.toggle_batch_selection(id),
             BackendCommand::Batch(action) => self.start_batch(action),
             BackendCommand::HistoryOpen(id) => self.open_history(id),
             BackendCommand::HistoryPage(direction) => self.page_history(direction).await,
@@ -623,14 +701,14 @@ impl Backend {
                 self.folder = folder;
                 self.offset = 0;
                 self.refresh_or_status().await;
-                self.start_sync(false).await;
+                self.start_sync(false);
             }
             BackendCommand::Folder(_) => {}
             BackendCommand::Filter(query, unread) => {
                 self.query = query;
                 self.unread = unread;
                 self.offset = 0;
-                self.refresh_or_status().await;
+                self.refresh_list().await;
             }
             BackendCommand::Page(direction) => {
                 self.offset = if direction < 0 {
@@ -638,7 +716,7 @@ impl Backend {
                 } else {
                     self.offset.saturating_add(PAGE)
                 };
-                self.refresh_or_status().await;
+                self.refresh_list().await;
             }
             BackendCommand::Open(id) => self.open(id),
             BackendCommand::Sync => self.sync_view().await,
@@ -705,13 +783,7 @@ impl Backend {
             }
             BackendCommand::Draft(form) => {
                 if let Some(active) = &mut self.composer {
-                    let mut draft = Draft::from(form);
-                    draft.delivery_pending = active.draft.delivery_pending;
-                    draft.attachments = active.draft.attachments.clone();
-                    draft.references = active.draft.references.clone();
-                    draft.forward = active.draft.forward.clone();
-                    active.draft_dirty |= draft != active.draft;
-                    active.draft = draft;
+                    active.draft_dirty |= active.draft.update_form(form);
                 }
             }
             BackendCommand::Send(form) => {
@@ -849,14 +921,19 @@ impl Backend {
                 }
                 self.refresh_or_status().await;
                 if !self.aggregate && self.folder != folder && !self.discover_on_poll {
-                    self.start_sync(false).await;
+                    self.start_sync(false);
                 }
             }
-            Completion::Opened { id, result } if self.selection == Some(id) => {
+            Completion::Opened {
+                id,
+                session,
+                result,
+            } if session.strong_count() != 0 && self.selection == Some(id) => {
                 post(&self.ui, |window| window.set_loading(false));
                 match *result {
                     Ok(rendered) => {
                         let RenderedMail {
+                            cache_hit,
                             markup,
                             mail,
                             links,
@@ -881,7 +958,7 @@ impl Backend {
                                     .windows(4)
                                     .any(|value| value.eq_ignore_ascii_case(b"cid:"))
                             }));
-                        let text = mail.readable_text;
+                        let text = slint::SharedString::from(mail.readable_text);
                         self.history_more = history.len() > reading_tools::HISTORY_PAGE;
                         self.history = history
                             .into_iter()
@@ -925,7 +1002,7 @@ impl Backend {
                         });
                         post(&self.ui, move |window| {
                             let mut reading = window.get_reading();
-                            reading.text = text.into();
+                            reading.text = text;
                             reading.recipients = recipients.into();
                             reading.rich = rich;
                             reading.replyable = replyable;
@@ -940,7 +1017,14 @@ impl Backend {
                         });
                         self.reflow();
                         self.publish_reading_tools();
-                        self.refresh_or_status().await;
+                        if cache_hit {
+                            match self.selection_update().await {
+                                Ok(update) => post(&self.ui, move |window| update(&window)),
+                                Err(error) => self.status(format!("无法读取邮件状态：{error:#}")),
+                            }
+                        } else {
+                            self.refresh_or_status().await;
+                        }
                         if legacy {
                             self.enrich_reader(id);
                         }
@@ -951,11 +1035,10 @@ impl Backend {
                 }
             }
             Completion::Opened { .. } => {}
-            Completion::RemoteImages {
-                generation,
-                pictures,
-            } => {
-                self.finish_remote_images(generation, pictures);
+            Completion::RemoteImages { session, pictures } => {
+                if session.strong_count() != 0 {
+                    self.finish_remote_images(pictures);
+                }
             }
             Completion::Mutated { id, seen, result } => {
                 self.mutating = false;
@@ -974,7 +1057,7 @@ impl Backend {
                         }
                         self.refresh_or_status().await;
                         if seen.is_none() {
-                            self.start_sync(false).await;
+                            self.start_sync(false);
                         }
                     }
                     Err(error) => self.status(format!("邮件操作失败：{error:#}")),
@@ -1030,12 +1113,13 @@ impl Backend {
         self.selection = None;
         self.selection_owner = None;
         self.opened = None;
+        self.resize_deadline = None;
         self.layout_worker.cancel();
         self.history.clear();
         self.history_more = false;
         self.history_offset = 0;
         self.approved_link = None;
-        self.remote_generation = self.remote_generation.wrapping_add(1);
+        self.reading_session = Arc::new(());
         self.remote_loading = false;
         post(&self.ui, |window| {
             window.set_reading(Reading::default());
@@ -1060,14 +1144,12 @@ impl Backend {
     }
 
     fn open(&mut self, id: i64) {
-        let Some(owner) = self.owners.get(&id).cloned() else {
+        let Some(item) = self.page.iter().find(|item| item.header.id == id) else {
             return;
         };
-        let Some(header) = self.headers.iter().find(|header| header.id == id) else {
-            return;
-        };
-        let reading = Self::preview(header);
-        let unread = !header.seen;
+        let owner = (item.account_id.clone(), item.folder_id.clone());
+        let reading = Self::preview(&item.header);
+        let unread = !item.header.seen;
         self.open_known(owner, reading, id, unread);
     }
 
@@ -1097,14 +1179,16 @@ impl Backend {
             window.set_loading(true);
         });
         let db = self.db.clone();
+        let session = Arc::downgrade(&self.reading_session);
         self.open_task = Some(self.tasks.spawn(async move {
             let result = async {
-                let mail = engine.open_message(id).await?;
-                render_mail(&db, &account, id, mail).await
+                let opened = engine.open_message_with_status(id).await?;
+                render_mail(&db, &account, id, opened, session.clone()).await
             }
             .await;
             Completion::Opened {
                 id,
+                session,
                 result: Box::new(result),
             }
         }));
@@ -1118,15 +1202,21 @@ impl Backend {
             return;
         };
         let db = self.db.clone();
+        let session = Arc::downgrade(&self.reading_session);
         self.open_task = Some(self.tasks.spawn(async move {
             let result = async {
                 let mail = engine.refresh_message_details(id).await?;
-                render_mail(&db, &account, id, mail).await
+                let opened = mail_core::sync::OpenedMail {
+                    mail,
+                    cache_hit: false,
+                };
+                render_mail(&db, &account, id, opened, session.clone()).await
             }
             .await;
             match result {
                 Ok(rendered) => Completion::Opened {
                     id,
+                    session,
                     result: Box::new(Ok(rendered)),
                 },
                 Err(_) => Completion::Ignored,
@@ -1134,7 +1224,7 @@ impl Backend {
         }));
     }
 
-    async fn start_sync(&mut self, discover: bool) {
+    fn start_sync(&mut self, discover: bool) {
         let Some(active) = &self.active else { return };
         if self.syncing || self.mutating {
             return;
@@ -1153,7 +1243,7 @@ impl Backend {
         let generation = self.sync_generation;
         self.account_states
             .insert(account.clone(), SyncStatus::Syncing);
-        let _ = self.publish_accounts().await;
+        self.publish_account_status(&account);
         post(&self.ui, |window| {
             window.set_syncing(true);
             window.set_status("同步邮件…".into());
@@ -1162,9 +1252,7 @@ impl Backend {
             let result = async {
                 let trash = if discover {
                     let (items, trash) = folders_for(&account, imap.list_folders().await?);
-                    for item in items {
-                        db.save_folder(item).await?;
-                    }
+                    db.save_folders(items).await?;
                     db.set_desktop_value(DesktopKey::Trash(&account), trash.clone())
                         .await?;
                     trash
@@ -1504,18 +1592,11 @@ impl Backend {
     }
 
     async fn send(&mut self, form: DraftForm) -> Result<()> {
-        let active = self.composer.as_ref().context("请先配置邮箱账号")?;
+        let active = self.composer.as_mut().context("请先配置邮箱账号")?;
         ensure!(!self.file_busy, "请先完成文件选择");
-        let mut draft = Draft::from(form);
-        draft.attachments = active.draft.attachments.clone();
-        draft.references = active.draft.references.clone();
-        draft.forward = active.draft.forward.clone();
-        let owner = active.owner.clone();
-        let slot = active.slot;
-        let attachments = draft.attachments.clone();
-        attachment_total(&attachments)?;
-        let to = addresses(&draft.to);
-        let cc = addresses(&draft.cc);
+        attachment_total(&active.draft.attachments)?;
+        let to = addresses(form.to.as_str());
+        let cc = addresses(form.cc.as_str());
         ensure!(
             !to.is_empty() || !cc.is_empty(),
             "请输入至少一位收件人的邮箱地址"
@@ -1523,9 +1604,15 @@ impl Backend {
         let sender = self
             .profiles
             .iter()
-            .find(|(config, _)| config.id == draft.sender_id)
-            .map(|(config, _)| config.clone())
+            .find(|(config, _)| config.id == form.sender_id.as_str())
+            .map(|(config, _)| config)
             .context("请选择可用的发件账号")?;
+        // Keep the updated draft available if MIME preparation or enqueueing fails.
+        active.draft.update_form(form);
+        active.draft.delivery_pending = false;
+        active.draft_dirty = true;
+        let active = self.composer.as_ref().context("请先配置邮箱账号")?;
+        let draft = &active.draft;
         let mail = PlainTextMail {
             from: sender.email.clone(),
             to,
@@ -1534,11 +1621,6 @@ impl Backend {
             body: draft.body.clone(),
             in_reply_to: valid_reply_id(&draft.reply_id),
         };
-        // Persist edits under the originating account if preparation fails.
-        if let Some(active) = &mut self.composer {
-            active.draft = draft.clone();
-            active.draft_dirty = true;
-        }
         let mut options = MailOptions {
             markdown: draft.markdown,
             references: draft.references.clone(),
@@ -1555,14 +1637,14 @@ impl Backend {
                 .collect();
             options.forwarded = engine.forward_attachments(source.id, ids).await?;
         }
-        let prepared = prepare_mail_with_options(mail, attachments, options).await?;
+        let prepared = prepare_mail_with_options(mail, draft.attachments.clone(), options).await?;
         self.db
             .enqueue_from_slot(
                 &sender.id,
-                &owner,
-                slot,
+                &active.owner,
+                active.slot,
                 draft.subject.clone(),
-                serde_json::to_string(&draft)?,
+                serde_json::to_string(draft)?,
                 prepared,
             )
             .await?;
@@ -1644,47 +1726,26 @@ impl Backend {
         self.refresh().await?;
         self.update_outbox().await;
         self.next_delivery = tokio::time::Instant::now();
-        self.start_sync(true).await;
+        self.start_sync(true);
         Ok(())
     }
 
-    async fn refresh(&mut self) -> Result<()> {
+    // Filters, paging and grouping do not change folders or the open message.
+    async fn refresh_list(&mut self) {
+        match self.list_update().await {
+            Ok(update) => post(&self.ui, update),
+            Err(error) => self.status(format!("无法读取本地邮件：{error:#}")),
+        }
+    }
+
+    async fn list_update(&mut self) -> Result<impl FnOnce(AppWindow) + Send + use<>> {
         let account = self
             .active
             .as_ref()
-            .map(|active| active.config.id.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let folders = if self.aggregate {
-            vec![]
-        } else {
-            self.db.folders(&account).await?
-        };
-        let rows = folders
-            .iter()
-            .map(|row| FolderRow {
-                id: row.folder.id.as_str().into(),
-                name: row.folder.display_name.as_str().into(),
-                unread: if row.unread == 0 {
-                    Default::default()
-                } else {
-                    row.unread.to_string().into()
-                },
-            })
-            .collect();
-        self.folders = folders.into_iter().map(|row| row.folder).collect();
-        let name = if self.aggregate {
-            "全部收件箱".into()
-        } else {
-            self.folders
-                .iter()
-                .find(|folder| folder.id == self.folder)
-                .map(|folder| folder.display_name.clone())
-                .unwrap_or_default()
-        };
-        let load = async |offset| -> Result<Vec<mail_core::storage::InboxItem>> {
+            .map_or("", |active| active.config.id.as_str());
+        let load = async |offset| -> Result<Vec<InboxItem>> {
             if self.threaded && !self.multi_select {
-                let folder = (!self.aggregate).then_some((account.as_str(), self.folder.as_str()));
+                let folder = (!self.aggregate).then_some((account, self.folder.as_str()));
                 Ok(self
                     .db
                     .conversation_page(folder, &self.query, self.unread, offset, PAGE + 1)
@@ -1697,23 +1758,15 @@ impl Backend {
             } else {
                 Ok(self
                     .db
-                    .list_filtered(
-                        &account,
+                    .folder_page(
+                        account,
                         &self.folder,
                         &self.query,
                         self.unread,
                         offset,
                         PAGE + 1,
                     )
-                    .await?
-                    .into_iter()
-                    .map(|header| mail_core::storage::InboxItem {
-                        account_id: account.clone(),
-                        folder_id: self.folder.clone(),
-                        header,
-                        thread_count: 1,
-                    })
-                    .collect())
+                    .await?)
             }
         };
         let mut headers = load(self.offset).await?;
@@ -1746,29 +1799,33 @@ impl Backend {
                     checked: self.batch_selection.contains_key(&header.id),
                     thread_count: i32::try_from(item.thread_count).unwrap_or(i32::MAX),
                     snippet: if header.body_cached {
-                        header
-                            .snippet
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .into()
+                        let mut preview = String::with_capacity(header.snippet.len());
+                        for word in header.snippet.split_whitespace() {
+                            if !preview.is_empty() {
+                                preview.push(' ');
+                            }
+                            preview.push_str(word);
+                        }
+                        preview.into()
                     } else {
                         "打开以读取正文".into()
                     },
                 }
             })
             .collect();
-        self.owners = headers
-            .iter()
-            .map(|item| {
-                (
-                    item.header.id,
-                    (item.account_id.clone(), item.folder_id.clone()),
-                )
-            })
-            .collect();
-        self.headers = headers.into_iter().map(|item| item.header).collect();
-        let folder = self.folder.clone();
+        self.page = headers;
+        let multi_select = self.multi_select;
+        let selection_count = i32::try_from(self.batch_selection.len()).unwrap_or(i32::MAX);
+        Ok(move |window: AppWindow| {
+            window.set_multi_select(multi_select);
+            window.set_selection_count(selection_count);
+            window.set_messages(model(messages));
+            window.set_more(more);
+            window.set_back(back);
+        })
+    }
+
+    async fn selection_update(&mut self) -> Result<impl FnOnce(&AppWindow) + Send + use<>> {
         let permanent = if let Some((owner, selected_folder)) = &self.selection_owner {
             self.db
                 .desktop_value(DesktopKey::Trash(owner))
@@ -1790,30 +1847,64 @@ impl Backend {
         } else {
             None
         };
+        Ok(move |window: &AppWindow| {
+            window.set_delete_permanent(permanent);
+            if let Some(unread) = unread {
+                window.set_unread(unread);
+            }
+        })
+    }
+
+    async fn refresh(&mut self) -> Result<()> {
+        let folders = if self.aggregate {
+            vec![]
+        } else {
+            let account = self
+                .active
+                .as_ref()
+                .map_or("", |active| active.config.id.as_str());
+            self.db.folders(account).await?
+        };
+        let rows = folders
+            .iter()
+            .map(|row| FolderRow {
+                id: row.folder.id.as_str().into(),
+                name: row.folder.display_name.as_str().into(),
+                unread: if row.unread == 0 {
+                    Default::default()
+                } else {
+                    row.unread.to_string().into()
+                },
+            })
+            .collect();
+        self.folders = folders.into_iter().map(|row| row.folder).collect();
+        let name = if self.aggregate {
+            "全部收件箱".into()
+        } else {
+            self.folders
+                .iter()
+                .find(|folder| folder.id == self.folder)
+                .map(|folder| folder.display_name.clone())
+                .unwrap_or_default()
+        };
+        let folder = self.folder.clone();
+        let update_selection = self.selection_update().await?;
         let configured = !self.profiles.is_empty();
-        let multi_select = self.multi_select;
-        let selection_count = i32::try_from(self.batch_selection.len()).unwrap_or(i32::MAX);
         let account_label = self
             .active
             .as_ref()
             .map(|active| active.config.email.clone())
             .unwrap_or_default();
         self.publish_accounts().await?;
+        let update_list = self.list_update().await?;
         post(&self.ui, move |window| {
             window.set_configured(configured);
-            window.set_multi_select(multi_select);
-            window.set_selection_count(selection_count);
             window.set_account(account_label.into());
             window.set_folders(model(rows));
-            window.set_messages(model(messages));
-            window.set_more(more);
-            window.set_back(back);
             window.set_folder_id(folder.into());
             window.set_folder_name(name.into());
-            window.set_delete_permanent(permanent);
-            if let Some(unread) = unread {
-                window.set_unread(unread);
-            }
+            update_selection(&window);
+            update_list(window);
         });
         Ok(())
     }
@@ -1895,12 +1986,15 @@ async fn render_mail(
     db: &Storage,
     account: &str,
     id: i64,
-    mail: ParsedMail,
+    opened: mail_core::sync::OpenedMail,
+    session: Weak<()>,
 ) -> Result<RenderedMail> {
     let history = db
         .conversation_history(account, id, 0, reading_tools::HISTORY_PAGE as u32 + 1)
         .await?;
-    Ok(tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        ensure!(session.strong_count() != 0, "阅读会话已结束");
+        let mail_core::sync::OpenedMail { mail, cache_hit } = opened;
         let (links, markup) = prepare_reader(
             mail.plain_text.as_deref(),
             mail.html.as_deref(),
@@ -1908,14 +2002,15 @@ async fn render_mail(
         );
         let markup = markup
             .unwrap_or_else(|| mail_core::parser::LayoutMarkup::plain_text(&mail.readable_text));
-        RenderedMail {
+        Ok(RenderedMail {
+            cache_hit,
             markup,
             mail,
             links,
             history,
-        }
+        })
     })
-    .await?)
+    .await?
 }
 
 fn addresses(text: &str) -> Vec<String> {
@@ -1935,4 +2030,42 @@ fn valid_reply_id(value: &str) -> Option<String> {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || "<>".contains(c)))
     .then(|| format!("<{value}>"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_form_preserves_attachment_and_thread_metadata() {
+        let mut draft = Draft {
+            delivery_pending: true,
+            attachments: vec![OutgoingAttachment {
+                path: "fixture.pdf".into(),
+                size_bytes: 42,
+            }],
+            references: vec!["<parent@example.test>".into()],
+            forward: Some(ForwardSource {
+                account: "fixture".into(),
+                id: 3,
+                attachments: vec![ParsedAttachment {
+                    filename: None,
+                    mime_type: "application/pdf".into(),
+                    size_bytes: 123,
+                    content_index: 4,
+                }],
+            }),
+            ..Draft::default()
+        };
+        let mut expected = draft.clone();
+        let mut form = DraftForm::from(&draft);
+        assert!(!draft.update_form(form.clone()));
+        form.body = "更新正文".into();
+        form.markdown = true;
+        assert!(draft.update_form(form.clone()));
+        expected.body = "更新正文".into();
+        expected.markdown = true;
+        assert!(draft == expected);
+        assert!(!draft.update_form(form));
+    }
 }

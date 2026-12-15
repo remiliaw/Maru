@@ -36,6 +36,7 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         "SELECT m.id,f.account_id,m.subject,m.message_id_header
         FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id>?1 ORDER BY m.id LIMIT 500",
     )?;
+    let mut indexer = ThreadIndexer::new(db)?;
     let mut last = 0;
     loop {
         let rows = select
@@ -52,8 +53,7 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             break;
         }
         for (id, account, subject, message_id) in rows {
-            index(
-                db,
+            indexer.index(
                 &account,
                 id,
                 &subject,
@@ -89,85 +89,106 @@ fn subject_key(subject: &str) -> (String, bool) {
     (key, reply)
 }
 
-fn merge(db: &Connection, account: &str, from: &str, into: &str) -> Result<()> {
-    if from != into {
-        db.execute("UPDATE messages SET thread_id=?3 WHERE thread_id=?2 AND folder_id IN (SELECT id FROM folders WHERE account_id=?1)",params![account,from,into])?;
-        db.execute(
-            "UPDATE thread_aliases SET thread_id=?3 WHERE account_id=?1 AND thread_id=?2",
-            params![account, from, into],
-        )?;
-    }
-    Ok(())
+/// Prepared once per batch, within the transaction that owns the headers.
+pub(super) struct ThreadIndexer<'db> {
+    resolve: rusqlite::Statement<'db>,
+    candidates: rusqlite::Statement<'db>,
+    merge_messages: rusqlite::Statement<'db>,
+    merge_aliases: rusqlite::Statement<'db>,
+    alias: rusqlite::Statement<'db>,
+    save: rusqlite::Statement<'db>,
 }
 
-pub(super) fn index(
-    db: &Connection,
-    account: &str,
-    row: i64,
-    subject: &str,
-    headers: &ThreadHeaders,
-) -> Result<()> {
-    let (subject, reply) = subject_key(subject);
-    let fallback = format!("s:{subject}");
-    let mut resolve =
-        db.prepare("SELECT thread_id FROM thread_aliases WHERE account_id=?1 AND message_id=?2")?;
-    let parent_ids = headers.references.iter().chain(&headers.in_reply_to);
-    let ids = parent_ids.clone().chain(headers.message_id.iter());
-    let mut known = Vec::new();
-    for id in ids.clone() {
-        if let Some(key) = resolve
-            .query_row(params![account, id], |r| r.get::<_, String>(0))
-            .optional()?
-            && !known.contains(&key)
-        {
-            known.push(key);
+impl<'db> ThreadIndexer<'db> {
+    pub(super) fn new(db: &'db Connection) -> Result<Self> {
+        Ok(Self {
+            resolve: db.prepare("SELECT thread_id FROM thread_aliases WHERE account_id=?1 AND message_id=?2")?,
+            candidates: db.prepare("SELECT DISTINCT m.thread_id FROM messages m JOIN folders f ON f.id=m.folder_id
+                WHERE f.account_id=?1 AND m.subject_key=?2 AND m.thread_id LIKE 'm:%' LIMIT 2")?,
+            merge_messages: db.prepare("UPDATE messages SET thread_id=?3 WHERE thread_id=?2 AND folder_id IN (SELECT id FROM folders WHERE account_id=?1)")?,
+            merge_aliases: db.prepare("UPDATE thread_aliases SET thread_id=?3 WHERE account_id=?1 AND thread_id=?2")?,
+            alias: db.prepare("INSERT INTO thread_aliases VALUES (?1,?2,?3)
+                ON CONFLICT(account_id,message_id) DO UPDATE SET thread_id=excluded.thread_id
+                WHERE thread_aliases.thread_id<>excluded.thread_id")?,
+            save: db.prepare("UPDATE messages SET message_id=?2,in_reply_to=?3,references_json=?4,thread_id=?5,subject_key=?6 WHERE id=?1")?,
+        })
+    }
+
+    fn merge(&mut self, account: &str, from: &str, into: &str) -> Result<()> {
+        if from != into {
+            self.merge_messages.execute(params![account, from, into])?;
+            self.merge_aliases.execute(params![account, from, into])?;
         }
+        Ok(())
     }
-    let parent = parent_ids.clone().next();
-    let root = parent.or(headers.message_id.as_ref());
-    let key = if parent.is_some() {
-        known
-            .iter()
-            .find(|id| id.starts_with("m:"))
-            .cloned()
-            .or_else(|| root.map(|id| format!("m:{id}")))
-    } else if let Some(key) = known.first() {
-        Some(key.clone())
-    } else if reply || root.is_none() {
-        let mut matches = db.prepare(
-            "SELECT DISTINCT m.thread_id FROM messages m JOIN folders f ON f.id=m.folder_id
-            WHERE f.account_id=?1 AND m.subject_key=?2 AND m.thread_id LIKE 'm:%' LIMIT 2",
-        )?;
-        let candidates = matches
-            .query_map(params![account, subject], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        match candidates.as_slice() {
-            [key] if !subject.is_empty() => Some(key.clone()),
-            _ if !subject.is_empty() => Some(fallback.clone()),
-            _ => root.map(|id| format!("m:{id}")),
+
+    pub(super) fn index(
+        &mut self,
+        account: &str,
+        row: i64,
+        subject: &str,
+        headers: &ThreadHeaders,
+    ) -> Result<()> {
+        let (subject, reply) = subject_key(subject);
+        let fallback = format!("s:{subject}");
+        let parent_ids = headers.references.iter().chain(&headers.in_reply_to);
+        let ids = parent_ids.clone().chain(headers.message_id.iter());
+        let mut known = Vec::new();
+        for id in ids.clone() {
+            if let Some(key) = self
+                .resolve
+                .query_row(params![account, id], |r| r.get::<_, String>(0))
+                .optional()?
+                && !known.contains(&key)
+            {
+                known.push(key);
+            }
         }
-    } else {
-        root.map(|id| format!("m:{id}"))
+        let parent = parent_ids.clone().next();
+        let root = parent.or(headers.message_id.as_ref());
+        let key = if parent.is_some() {
+            known
+                .iter()
+                .find(|id| id.starts_with("m:"))
+                .cloned()
+                .or_else(|| root.map(|id| format!("m:{id}")))
+        } else if let Some(key) = known.first() {
+            Some(key.clone())
+        } else if reply || root.is_none() {
+            let candidates = self
+                .candidates
+                .query_map(params![account, subject], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            match candidates.as_slice() {
+                [key] if !subject.is_empty() => Some(key.clone()),
+                _ if !subject.is_empty() => Some(fallback.clone()),
+                _ => root.map(|id| format!("m:{id}")),
+            }
+        } else {
+            root.map(|id| format!("m:{id}"))
+        }
+        .unwrap_or_else(|| format!("local:{row}"));
+        for previous in known {
+            self.merge(account, &previous, &key)?;
+        }
+        if parent.is_none() && !reply && !subject.is_empty() && key.starts_with("m:") {
+            self.merge(account, &fallback, &key)?;
+        }
+        for id in ids {
+            self.alias.execute(params![account, id, key])?;
+        }
+        // Message-ID and In-Reply-To are indexed as individual identifiers; keep
+        // complete chains for constructing replies without re-fetching headers.
+        self.save.execute(params![
+            row,
+            headers.message_id,
+            headers.in_reply_to.first(),
+            serde_json::to_string(headers).map_err(|_| StorageError::Profile)?,
+            key,
+            subject
+        ])?;
+        Ok(())
     }
-    .unwrap_or_else(|| format!("local:{row}"));
-    for previous in known {
-        merge(db, account, &previous, &key)?;
-    }
-    if parent.is_none() && !reply && !subject.is_empty() && key.starts_with("m:") {
-        merge(db, account, &fallback, &key)?;
-    }
-    for id in ids {
-        db.execute(
-            "INSERT INTO thread_aliases VALUES (?1,?2,?3)
-            ON CONFLICT(account_id,message_id) DO UPDATE SET thread_id=excluded.thread_id",
-            params![account, id, key],
-        )?;
-    }
-    // Message-ID and In-Reply-To are indexed as individual identifiers; keep
-    // complete chains for constructing replies without re-fetching headers.
-    db.execute("UPDATE messages SET message_id=?2,in_reply_to=?3,references_json=?4,thread_id=?5,subject_key=?6 WHERE id=?1",
-        params![row,headers.message_id,headers.in_reply_to.first(),serde_json::to_string(headers).map_err(|_|StorageError::Profile)?,key,subject])?;
-    Ok(())
 }
 
 impl Storage {
@@ -325,6 +346,39 @@ mod tests {
                 .header
                 .uid,
             2
+        );
+        // With tied timestamps the highest row ID wins. Fetch its own preview
+        // even when the remaining rows only match via a body search.
+        db.call(|db| {
+            db.execute(
+                "UPDATE messages SET date=42, thread_id='shared', readable_text='100% '||id
+                 WHERE folder_id IN ('a-in','b-in')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let rows = db
+            .conversation_page(None, "100%", false, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].header.id > rows[1].header.id);
+        for row in &rows {
+            let expected = db
+                .search_account(&row.account_id, "100%", 0, 1)
+                .await
+                .unwrap();
+            assert_eq!(row.header, expected[0].header);
+            assert_eq!(row.header.snippet, format!("100% {}", row.header.id));
+            assert_eq!(row.thread_count, if row.account_id == "a" { 5 } else { 1 });
+        }
+        assert_eq!(
+            db.conversation_page(None, "100%", false, 1, 1)
+                .await
+                .unwrap(),
+            rows[1..]
         );
         let root = history[2].header.id;
         assert!(matches!(

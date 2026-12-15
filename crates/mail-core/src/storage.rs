@@ -244,12 +244,32 @@ impl Storage {
 
     /// Registers a folder ID scoped to a specific account and remote mailbox.
     pub async fn save_folder(&self, folder: Folder) -> Result<()> {
+        self.save_folders(vec![folder]).await
+    }
+
+    /// Register a complete discovery batch atomically, preserving sync cursors.
+    pub async fn save_folders(&self, folders: Vec<Folder>) -> Result<()> {
+        if folders.is_empty() {
+            return Ok(());
+        }
         self.call(move |db| {
-            let updated = db.execute("INSERT INTO folders(id,account_id,display_name,remote_name) VALUES (?1,?2,?3,?4)
-                ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name
-                WHERE folders.account_id=excluded.account_id AND folders.remote_name=excluded.remote_name",
-                params![folder.id, folder.account_id, folder.display_name, folder.remote_name])?;
-            if updated == 0 { return Err(StorageError::Stale); }
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut upsert = tx.prepare(
+                    "INSERT INTO folders(id,account_id,display_name,remote_name) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name
+                     WHERE folders.account_id=excluded.account_id AND folders.remote_name=excluded.remote_name",
+                )?;
+                for folder in folders {
+                    let updated = upsert.execute(params![
+                        folder.id, folder.account_id, folder.display_name, folder.remote_name,
+                    ])?;
+                    if updated == 0 {
+                        return Err(StorageError::Stale);
+                    }
+                }
+            }
+            tx.commit()?;
             Ok(())
         }).await
     }
@@ -278,18 +298,31 @@ impl Storage {
         limit: u32,
     ) -> Result<Vec<CachedHeader>> {
         Ok(self
-            .search(
-                Some((account_id, Some(folder_id))),
-                query,
-                unread,
-                offset,
-                limit,
-                false,
-            )
+            .folder_page(account_id, folder_id, query, unread, offset, limit)
             .await?
             .into_iter()
             .map(|item| item.header)
             .collect())
+    }
+
+    pub async fn folder_page(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        query: &str,
+        unread: bool,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<InboxItem>> {
+        self.search(
+            Some((account_id, Some(folder_id))),
+            query,
+            unread,
+            offset,
+            limit,
+            false,
+        )
+        .await
     }
 
     /// Searches all cached folders of one account, including downloaded text.
@@ -357,17 +390,36 @@ impl Storage {
             )
         });
         self.call(move |db| {
-            let base = format!("SELECT m.id AS row_id,m.uid,m.date AS stamp,m.subject,m.sender_name,m.sender_address,m.seen,m.starred,m.readable_text IS NOT NULL,
-                coalesce(substr(m.readable_text,1,240),''), f.account_id,f.id, {group} FROM messages m JOIN folders f ON f.id=m.folder_id
-                WHERE {predicate} AND (NOT ?4 OR m.seen=0) AND (?3 IS NULL OR
-                m.subject LIKE ?3 ESCAPE '\\' OR m.sender_name LIKE ?3 ESCAPE '\\' OR m.sender_address LIKE ?3 ESCAPE '\\' OR m.readable_text LIKE ?3 ESCAPE '\\')
-                ", group=if conversations { "COUNT(*) OVER (PARTITION BY f.account_id,coalesce(m.thread_id,'local:'||m.id)) AS total,
-                ROW_NUMBER() OVER (PARTITION BY f.account_id,coalesce(m.thread_id,'local:'||m.id) ORDER BY m.date DESC,m.id DESC) AS pos" } else {"1 AS total"});
-            let sql=if conversations {
-                format!("SELECT * FROM ({base}) WHERE pos=1 ORDER BY stamp DESC,row_id DESC LIMIT ?5 OFFSET ?6")
-            } else {format!("{base} ORDER BY {order} LIMIT ?5 OFFSET ?6")};
+            let columns = "m.id,m.uid,m.date,m.subject,m.sender_name,m.sender_address,
+                m.seen,m.starred,m.readable_text IS NOT NULL,
+                coalesce(substr(m.readable_text,1,240),''),f.account_id,f.id";
+            // Keep the partial index predicate visible to SQLite at prepare time.
+            let unread_clause = if unread { " AND m.seen=0" } else { "" };
+            let matching = format!(r"FROM messages m JOIN folders f ON f.id=m.folder_id
+                WHERE {predicate}{unread_clause} AND (?3 IS NULL OR
+                m.subject LIKE ?3 ESCAPE '\' OR m.sender_name LIKE ?3 ESCAPE '\' OR
+                m.sender_address LIKE ?3 ESCAPE '\' OR m.readable_text LIKE ?3 ESCAPE '\')");
+            // Rank only IDs and dates. Fetch headers and body previews after pagination.
+            let sql = if conversations {
+                format!("WITH ranked AS (
+                    SELECT m.id AS row_id,m.date AS stamp,
+                        COUNT(*) OVER (thread ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total,
+                        ROW_NUMBER() OVER thread AS pos
+                    {matching}
+                    WINDOW thread AS (PARTITION BY f.account_id,coalesce(m.thread_id,'local:'||m.id)
+                                      ORDER BY m.date DESC,m.id DESC)
+                ), page AS (
+                    SELECT row_id,stamp,total FROM ranked WHERE pos=1
+                    ORDER BY stamp DESC,row_id DESC LIMIT ?4 OFFSET ?5
+                )
+                SELECT {columns},page.total FROM page
+                JOIN messages m ON m.id=page.row_id JOIN folders f ON f.id=m.folder_id
+                ORDER BY page.stamp DESC,page.row_id DESC")
+            } else {
+                format!("SELECT {columns},1 {matching} ORDER BY {order} LIMIT ?4 OFFSET ?5")
+            };
             let mut stmt=db.prepare(&sql)?;
-            Ok(stmt.query_map(params![account,folder,pattern,unread,limit.min(500),offset], |r| Ok(InboxItem { account_id:r.get(10)?, folder_id:r.get(11)?, header:header(r)?,thread_count:r.get(12)? }))?.collect::<rusqlite::Result<_>>()?)
+            Ok(stmt.query_map(params![account,folder,pattern,limit.min(500),offset], |r| Ok(InboxItem { account_id:r.get(10)?, folder_id:r.get(11)?, header:header(r)?,thread_count:r.get(12)? }))?.collect::<rusqlite::Result<_>>()?)
         }).await
     }
 
@@ -418,6 +470,32 @@ impl Storage {
             }
             Ok(())
         }).await
+    }
+
+    /// Legacy caches may use a local ID unrelated to the IMAP mailbox name.
+    pub(crate) async fn inbox_id(&self, account: &str) -> Result<Option<String>> {
+        let account = account.to_owned();
+        self.call(move |db| {
+            Ok(db.query_row(
+                "SELECT id FROM folders WHERE account_id=?1 AND remote_name='INBOX' COLLATE NOCASE
+                 ORDER BY display_name,id LIMIT 1",
+                [account], |row| row.get(0),
+            ).optional()?)
+        })
+        .await
+    }
+
+    /// Match the sum of per-folder badges without loading and sorting folder metadata.
+    pub async fn unread_by_account(&self) -> Result<std::collections::HashMap<String, u64>> {
+        self.call(|db| {
+            let mut statement = db.prepare(
+                "SELECT account_id, SUM((SELECT count(*) FROM messages
+                 WHERE folder_id=folders.id AND seen=0)) FROM folders GROUP BY account_id",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
     }
 
     pub async fn folders(&self, account_id: &str) -> Result<Vec<CachedFolder>> {
@@ -521,7 +599,8 @@ impl Storage {
             if state.validity != Some(delta.validity) {
                 tx.execute("DELETE FROM messages WHERE folder_id=?1", [&state.folder_id])?;
             }
-            {
+            if !delta.headers.is_empty() {
+                let mut indexer = threads::ThreadIndexer::new(&tx)?;
                 let mut header = tx.prepare(
                     "INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
@@ -532,9 +611,12 @@ impl Storage {
                     let subject=item.subject.as_deref().unwrap_or_default();
                     let id=header.query_row(params![state.folder_id,item.uid,item.date.map_or(0, |date| date.timestamp()),
                         subject,item.from_name.unwrap_or_default(),item.from_address.unwrap_or_default(),item.seen,item.starred],|r|r.get(0))?;
-                    threads::index(&tx,&state.account_id,id,subject,&item.thread)?;
+                    indexer.index(&state.account_id,id,subject,&item.thread)?;
                 }
-                let mut flags = tx.prepare("UPDATE messages SET seen=?3,starred=?4 WHERE folder_id=?1 AND uid=?2")?;
+            }
+            if !delta.flags.is_empty() {
+                let mut flags = tx.prepare("UPDATE messages SET seen=?3,starred=?4
+                    WHERE folder_id=?1 AND uid=?2 AND (seen<>?3 OR starred<>?4)")?;
                 for item in delta.flags {
                     flags.execute(params![state.folder_id,item.uid,item.seen,item.starred])?;
                 }
@@ -634,7 +716,7 @@ impl Storage {
             )?;
             // AUTOINCREMENT preserves the old ID's retirement across a UIDVALIDITY reset.
             if updated == 0 { return Err(StorageError::Stale); }
-            threads::index(&tx,&account,id,mail.subject.as_deref().unwrap_or_default(),&mail.thread)?;
+            threads::ThreadIndexer::new(&tx)?.index(&account,id,mail.subject.as_deref().unwrap_or_default(),&mail.thread)?;
             tx.execute("DELETE FROM inline_images WHERE message_id=?1",[id])?;
             for image in &mail.inline_images {
                 let (original_width, original_height) = image.original_size.unzip();
@@ -699,6 +781,13 @@ fn initialize(mut db: Connection) -> Result<Connection> {
              PRAGMA user_version = 7;",
         )?;
     }
+    // Index-only change: keep v7 caches readable by earlier builds. The
+    // folder prefix also serves badge counts, so retire the narrower index.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_unread_order
+             ON messages(folder_id, date DESC, uid DESC) WHERE seen=0;
+         DROP INDEX IF EXISTS messages_folder_unread;",
+    )?;
     tx.commit()?;
     Ok(db)
 }
@@ -707,6 +796,96 @@ fn initialize(mut db: Connection) -> Result<Connection> {
 mod tests {
     use super::*;
     use crate::{AccountConfig, providers::SecurityMode};
+
+    #[tokio::test]
+    async fn flag_sync_only_writes_changed_messages() {
+        use crate::imap_client::MessageFlags;
+        let db = Storage::open(":memory:").await.unwrap();
+        db.call(|db| {
+            db.execute_batch("INSERT INTO accounts VALUES ('a','','');
+                INSERT INTO folders(id,account_id,display_name,remote_name,uid_validity,last_synced_uid)
+                    VALUES ('in','a','','INBOX',7,3);
+                INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred)
+                    VALUES ('in',1,1,'','','',0,0),('in',2,2,'','','',0,0),('in',3,3,'','','',1,0);
+                CREATE TEMP TABLE writes(uid INTEGER);
+                CREATE TEMP TRIGGER track_flags AFTER UPDATE OF seen,starred ON messages
+                    BEGIN INSERT INTO writes VALUES(NEW.uid); END;")?;
+            Ok(())
+        }).await.unwrap();
+        for _ in 0..2 {
+            let state = db.folder_state("a", "in").await.unwrap();
+            db.apply_delta(
+                state,
+                FolderDelta {
+                    validity: 7,
+                    high_uid: 3,
+                    headers: vec![],
+                    flags: (1..=3)
+                        .map(|uid| MessageFlags {
+                            uid,
+                            seen: uid != 1,
+                            starred: uid == 3,
+                        })
+                        .collect(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let writes = db
+            .call(|db| {
+                let mut stmt = db.prepare("SELECT uid FROM writes ORDER BY uid")?;
+                Ok(stmt
+                    .query_map([], |r| r.get::<_, u32>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(writes, [2, 3]);
+    }
+
+    #[tokio::test]
+    async fn discovery_batch_rolls_back_conflicts_and_preserves_cursor() {
+        let db = Storage::open(":memory:").await.unwrap();
+        db.save_account("a", "a@example.test", "a").await.unwrap();
+        let folder = |id: &str, name: &str| Folder {
+            id: id.into(),
+            account_id: "a".into(),
+            display_name: name.into(),
+            remote_name: name.into(),
+        };
+        db.save_folder(folder("in", "INBOX")).await.unwrap();
+        db.call(|db| {
+            db.execute(
+                "UPDATE folders SET uid_validity=7,last_synced_uid=89,revision=3",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let mut renamed = folder("in", "INBOX");
+        renamed.display_name = "Inbox renamed".into();
+        let mut batch = vec![renamed, folder("sent", "Sent")];
+        batch.push(folder("in", "Other"));
+        assert!(matches!(
+            db.save_folders(batch.clone()).await,
+            Err(StorageError::Stale)
+        ));
+        let rows = db.folders("a").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].folder.display_name, "INBOX");
+        batch.pop();
+        db.save_folders(batch).await.unwrap();
+        let rows = db.folders("a").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].folder.display_name, "Inbox renamed");
+        let state = db.folder_state("a", "in").await.unwrap();
+        assert_eq!(
+            (state.validity, state.high_uid, state.revision),
+            (Some(7), 89, 3)
+        );
+    }
 
     #[tokio::test]
     async fn isolated_cache_and_ordered_unified_pages() {
@@ -735,6 +914,19 @@ mod tests {
                 ('a-in',2,10,'older','','',1,0,NULL),('a-sent',1,30,'sent','','',1,0,'发票');")?;
             Ok(())
         }).await.unwrap();
+        assert_eq!(
+            db.unread_by_account().await.unwrap(),
+            [("a".to_owned(), 1), ("b".to_owned(), 1)].into()
+        );
+        assert_eq!(db.inbox_id("a").await.unwrap().as_deref(), Some("a-in"));
+        assert_eq!(db.inbox_id("b").await.unwrap().as_deref(), Some("b-in"));
+        assert!(db.inbox_id("missing").await.unwrap().is_none());
+        let page = db.folder_page("a", "a-in", "", false, 1, 1).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].account_id, "a");
+        assert_eq!(page[0].folder_id, "a-in");
+        assert_eq!(page[0].header.subject, "older");
+        assert_eq!(page[0].thread_count, 1);
         let all = db.unified_inbox("", 0, 10).await.unwrap();
         assert_eq!(
             all.iter()
@@ -750,6 +942,22 @@ mod tests {
         );
         assert_eq!(db.search_account("b", "%", 0, 10).await.unwrap(), all[..1]);
         assert!(db.list("b", "a-in", "", 0, 10).await.unwrap().is_empty());
+        assert_eq!(
+            db.unified_inbox_filtered("", true, 1, 1).await.unwrap(),
+            all[1..2]
+        );
+        assert_eq!(
+            db.folder_page("a", "a-in", "10%", true, 0, 10)
+                .await
+                .unwrap(),
+            all[1..2]
+        );
+        assert!(
+            db.folder_page("a", "a-in", "older", true, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let id = all[1].header.id;
         assert!(db.message_seen("b", id).await.unwrap().is_none());
         assert!(matches!(
@@ -761,8 +969,43 @@ mod tests {
             Err(StorageError::Stale)
         ));
         assert_eq!(db.message_seen("a", id).await.unwrap(), Some(false));
+        db.call(|db| {
+            db.execute("UPDATE messages SET seen=0 WHERE folder_id!='b-in'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.unread_by_account().await.unwrap(),
+            [("a".to_owned(), 3), ("b".to_owned(), 1)].into()
+        );
         db.remove_account("a").await.unwrap();
         assert_eq!(db.unified_inbox("", 0, 10).await.unwrap(), all[..1]);
+    }
+
+    #[test]
+    fn upgrades_unread_index_on_existing_v7_cache() {
+        let db = initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.execute_batch("DROP INDEX messages_unread_order;
+            CREATE INDEX messages_folder_unread ON messages(folder_id) WHERE seen=0;
+            INSERT INTO accounts VALUES ('a','a@example.test','A');
+            INSERT INTO folders(id,account_id,display_name,remote_name) VALUES ('f','a','Inbox','INBOX');
+            INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred)
+            VALUES ('f',2,10,'cached','','',0,0), ('f',3,10,'read','','',1,0);").unwrap();
+        let db = initialize(initialize(db).unwrap()).unwrap();
+        let uid: u32 = db
+            .query_row(
+                "SELECT uid FROM messages INDEXED BY messages_unread_order
+            WHERE folder_id='f' AND seen=0 ORDER BY date DESC,uid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(uid, 2);
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]

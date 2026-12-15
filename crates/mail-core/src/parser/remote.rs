@@ -118,6 +118,17 @@ impl Resolver for PublicResolver {
 
 /// Called only for URLs approved for the currently open message.
 pub fn fetch_remote_pictures(urls: &[String]) -> Vec<RemotePicture> {
+    fetch_remote_pictures_while(urls, || true)
+}
+
+/// Stop between blocking operations when the reader leaves this message.
+pub fn fetch_remote_pictures_while(
+    urls: &[String],
+    active: impl Fn() -> bool,
+) -> Vec<RemotePicture> {
+    if !active() {
+        return Vec::new();
+    }
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -137,8 +148,9 @@ pub fn fetch_remote_pictures(urls: &[String]) -> Vec<RemotePicture> {
     urls.iter()
         .filter(|url| seen.insert(url.as_str()))
         .take(MAX_REMOTE_IMAGES)
+        .take_while(|_| active())
         .filter_map(|url| {
-            let (image, original_size) = fetch_one(&agent, image_url(url)?, until)?;
+            let (image, original_size) = fetch_one(&agent, image_url(url)?, until, &active)?;
             Some(RemotePicture {
                 url: url.clone(),
                 width: image.width(),
@@ -154,9 +166,10 @@ fn fetch_one(
     agent: &ureq::Agent,
     mut url: Url,
     until: Instant,
+    active: &impl Fn() -> bool,
 ) -> Option<(image::RgbaImage, (u32, u32))> {
     for _ in 0..=3 {
-        if Instant::now() >= until {
+        if !active() || Instant::now() >= until {
             return None;
         }
         let mut response = agent
@@ -169,7 +182,7 @@ fn fetch_one(
             url = image_url(url.join(target).ok()?.as_str())?;
             continue;
         }
-        if !response.status().is_success() {
+        if !active() || !response.status().is_success() {
             return None;
         }
         let data = response
@@ -178,6 +191,9 @@ fn fetch_one(
             .limit(2 * 1024 * 1024)
             .read_to_vec()
             .ok()?;
+        if !active() {
+            return None;
+        }
         return media::bounded_image(&data, 512, 320);
     }
     None
@@ -186,6 +202,21 @@ fn fetch_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_batch_stops_before_requests() {
+        let checks = std::cell::Cell::new(0);
+        let urls = [
+            "https://example.test/a".into(),
+            "https://example.test/b".into(),
+        ];
+        let pictures = fetch_remote_pictures_while(&urls, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        });
+        assert!(pictures.is_empty());
+        assert_eq!(checks.get(), 2);
+    }
 
     #[test]
     fn only_public_https_image_endpoints_are_eligible() {
