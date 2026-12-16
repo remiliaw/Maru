@@ -1,176 +1,51 @@
-# Maru 邮箱
+# <img src="design/logo/maru-icon-32.png" width="32" height="32" alt=""> Maru 邮箱
 
-Maru 是使用 Rust、Slint 和 Fluent 控件的桌面邮箱。文件夹和邮件列表缓存在 SQLite 中，断网后仍可阅读保留在缓存中的邮件。
+Maru 是一款轻量的桌面邮件客户端。你可以把工作和个人邮箱放在一起，打开「全部收件箱」一次看完新邮件，也可以点进某个账号，专心处理那里的消息。
 
-正文统一由 Ultralight 2.0.0-beta.3 离屏渲染。HTML 经过清洗，纯文本转义后保留换行与缩进。远程图片默认拦截，只有用户确认后，Maru 才会为当前邮件加载受限的 HTTPS 图片。辅助进程禁用 JavaScript，按实际屏幕缩放比例绘制，经管道返回位图和链接位置。长邮件分段绘制，链接仍由 Maru 确认。位图中的文字暂不支持直接选中复制。
+左边选邮箱，中间翻邮件，右边直接读正文。遇到一长串来回回复，切到会话视图，就能把上下文连起来看。
 
-阅读器按 256 行物理像素分段保存整页。后台对纯色像素块做无损压缩，压缩收益小的图片段保留原始像素。Slint 只为可见部分及上下各 64 物理像素的预加载区域创建图片。滚动时从内存恢复对应段，无需重新排版或将正文写入临时文件。
+## 开始使用
 
-Windows 阅读器使用系统选择的字体和字形索引，通过只读文件映射让多个字重共享同一份字体数据。映射缓存最多保留 8 个文件，超过 64 MiB 或无法映射的字体沿用平台加载方式。更新这项功能需要重新构建并替换 `ultralight/maru-render.exe`。
+目前主要在 **Windows 11 x64** 上开发和测试。macOS 和 Linux 还没有完成运行验证。
 
-连续切换时，阅读器使用同一辅助进程完成最多 16 次排版。每次都新建非持久会话和视图，完成后移除当前文档并请求引擎释放内存。空闲 3 秒、离线 HTML 超过 2 MiB 或位图超过 3,145,728 像素时结束辅助进程。最小化或关闭到托盘时释放正文位图和链接区域，重新显示时根据当前邮件重新排版。
+如果你有 Windows 程序包，解压后打开 `mail-app.exe`。请把旁边的 `ultralight` 文件夹留在原处，Maru 需要它来显示图文邮件。如果你下载的是 GitHub 源码，请先看[构建指南](docs/guide.md)。
 
-超出清洗限制时，Maru 会把可读文本交给同一引擎。辅助程序缺失、排版超过 5 秒、整页超过 12,582,912 物理像素或渲染失败时，阅读区会提示原因并显示可读文本。复杂邮件仍可在浏览器中查看原版。
+### 添加第一个邮箱
 
-在浏览器中打开邮件时，初始预览会清洗 HTML 并阻止远程图片和邮件脚本。可以分别确认加载图片或运行脚本，也可以选择「全部启用」一次确认两项，授权仅在当前预览页有效。脚本模式允许邮件内联脚本和事件在隔离框架中运行，远程脚本、表单和弹窗仍受限制。
+打开 Maru，点击左侧的「添加邮箱」，填入邮箱地址。Maru 会根据地址识别常见的邮箱服务商。
 
-## 编译和启动
+- **QQ 邮箱**　先在网页版 QQ 邮箱里开启 IMAP/SMTP，生成客户端授权码。回到 Maru，填入授权码，点击「测试连接」，通过后点「保存账号」。
+- **Gmail**　选择「Google OAuth2」，点击「在浏览器中登录授权」。如果提示缺少 Client ID，请先按[Google 登录指南](docs/guide.md#google-邮箱-oauth2-登录)配置。已有 Google 应用专用密码也可以直接使用。
+- **其他邮箱**　如果自动识别的设置不合适，打开「高级服务器设置」，按照服务商提供的信息填写 IMAP 和 SMTP 地址及端口，再测试连接并保存。
 
-使用 Rust 1.98 或更新版本。Windows 需要 Visual Studio C++ 构建工具和 Windows SDK，macOS 需要 Xcode 命令行工具。Linux 需安装 C 构建工具、OpenSSL、D-Bus 和 Wayland 开发库，以及可用的桌面会话和 XDG Desktop Portal 文件选择器。
+添加后，Maru 会在后台同步邮件。想立刻检查新邮件，按 **F5** 就好。
 
-```powershell
-cargo run --locked -p mail-app
-cargo test --workspace
-cargo build --release
-```
+## 日常使用
 
-Windows Release 文件为 `target/release/mail-app.exe`。它使用 Windows GUI 子系统，静态包含 SQLite 与 MSVC C 运行库。
+**找一封旧邮件**
 
-### 构建 Ultralight 阅读器
+按 **Ctrl + F** 搜索主题、发件人或已缓存的正文。断网时，之前打开且仍在缓存里的邮件也能读。
 
-从 [Ultralight 官网](https://ultralig.ht/download/) 下载 Windows x64 SDK 2.0.0-beta.3，解压后在仓库根目录运行以下命令，将示例路径换成 SDK 目录。脚本需要 MSVC C++20 工具链。
+**写到一半，晚点再发**
 
-```powershell
-./crates/mail-app/ultralight/build.ps1 -Sdk C:\SDK\Ultralight
-cargo build --release --locked -p mail-app
-```
+按 **Ctrl + N** 写信，或按 **Ctrl + R** 回复当前邮件。Maru 会自动保存草稿。如果加了附件，发送前请别移动或删除原文件。
 
-程序会查找同级目录下的 `ultralight/maru-render.exe`。脚本同时复制 SDK 的 DLL、资源和许可文件。调试版可指定 `-Output target/debug/ultralight`。仅运行 Cargo 不会下载 SDK。
+**只看正文，稍后再下载附件**
 
-也可使用 CMake 3.20+ 和对应平台的 SDK 构建。将输出的整个 `ultralight` 目录复制到客户端可执行文件旁，非 Windows 平台使用文件名 `maru-render`。目前只在 Windows x64 验证过运行效果。
+对于支持分段读取的邮件，Maru 会先显示正文。需要附件时，点击文件名选择保存位置，已有的同名文件会保留。
 
-```sh
-cmake -S crates/mail-app/ultralight -B target/renderer-build -DCMAKE_PREFIX_PATH=/path/to/Ultralight -DCMAKE_BUILD_TYPE=Release
-cmake --build target/renderer-build --config Release
-```
+**关掉窗口后继续收信**
 
-Windows 发布目录准备好后，可在项目根目录运行以下测试。默认工作区测试覆盖辅助程序缺失的处理，指定测试程序后还会验证 HTML、纯文本、主题和缩放切换、阅读器挂起与恢复。
+勾选左下角的「关闭时留在托盘」。想完全退出时，从托盘菜单选择「退出」。
 
-```powershell
-python crates/mail-app/ultralight/smoke.py
-cargo test -p mail-app --locked reader_scroll_loads -- --ignored
-$env:MARU_TEST_RENDERER = (Resolve-Path target/release/ultralight/maru-render.exe).Path
-cargo test -p mail-app --locked aggregate_reply
-Remove-Item Env:MARU_TEST_RENDERER
-```
+## 为什么有些图片没显示？
 
-### 附件和离线缓存
+有些邮件会通过远程图片记录你是否打开过邮件。Maru 默认拦截这些图片。信任发件人时，点击「加载此邮件的图片」即可，这次允许只对当前邮件有效。
 
-首次打开未缓存的邮件时，Maru 查询 IMAP `BODYSTRUCTURE`。对于常见的 mixed、alternative 和 related 嵌套结构，优先读取邮件头、各段 MIME 头、正文和内嵌资源。符合条件的附件只记录服务器分段位置。Base64 大小按编码长度估算，界面用“约”标注。点击保存时按 512 KiB 分块读取、解码到目标目录的临时文件，成功后才保存到指定文件名，不覆盖同名文件。单段编码数据上限为 256 MiB。转发时只有所选附件都有分段信息才能按段下载，实际解码后仍检查 16 MiB 发送上限。
+如果排版和预期不一样，可以点「查看原版」在浏览器里打开。预览页默认也会拦截远程图片和脚本。阅读普通邮件通常不需要启用脚本。
 
-旧缓存缺少分段信息、服务器拒绝结构查询、复杂嵌套或正文预览预算超过 8 MiB 时可能需要整封读取。分段下载中途遇到错误会丢弃不完整文件。可运行以下离线测试验证大附件和十万封邮件列表。
+---
 
-```powershell
-cargo test -p mail-core --locked large_attachment_stream -- --ignored
-cargo test -p mail-core --release --locked mailbox_100000 -- --ignored --nocapture
-```
+Maru 使用 Rust 和 Slint 构建，图文邮件由 Ultralight 排版。
 
-正文、HTML 和内嵌缩略图默认共用 256 MiB 磁盘缓存。启动前可设置进程环境变量 `MARU_CACHE_MB`，例如 PowerShell 中使用 `$env:MARU_CACHE_MB = '512'`。超限时优先移除最久未读的内容，单封超限时仅供本次阅读。回收后的正文需要联网重新打开，也暂时不参与正文搜索。邮件头、标记、附件元数据、草稿、发件箱和已另存的文件均保留。SQLite 会复用释放的页面，数据库文件大小可能超过缓存预算。
-
-### 连续阅读测试
-
-在 Windows 上先构建 Ultralight 阅读器并关闭 Maru，然后从仓库根目录用 PowerShell 7 运行以下脚本。
-
-```powershell
-./crates/mail-app/ultralight/measure-reader.ps1
-# 连续切换 2,400 次
-./crates/mail-app/ultralight/measure-reader.ps1 -Rounds 40
-```
-
-脚本使用 Release 测试程序、临时 SQLite 邮箱和 Slint 软件绘制窗口，依次打开 20 封纯文本、20 封短图文和 20 封长图文。每封邮件均经实际 Ultralight 辅助进程排版。每次运行的帧耗时、错误日志和工作集采样保存在 `target/reader-run-*/` 下。
-
-`working-set.csv` 中 `time` 为毫秒，`frame` 为最近完成的帧号，第 60 × Rounds 帧包含保留最后一封邮件的 3.4 秒观察期，下一帧代表清空阅读区后的观察阶段。`helperId` 为采样时的辅助进程编号，0 表示未检测到。`main`、`helper` 和 `combined` 分别记录测试主进程、辅助进程和二者合计工作集，单位为字节。`privateBytes` 只记录主进程私有内存。采样可能漏掉瞬时峰值，相加也可能重复计算共享页。测试不包含真实邮箱网络延迟和桌面合成器开销。
-
-## 首次使用
-
-1. 选择「添加邮箱账号」，填写邮箱、IMAP/SMTP 地址、端口和服务商提供的应用密码或授权码。按服务商要求勾选 STARTTLS。
-2. 点击「测试连接」，通过 IMAP 和 SMTP 检查后保存。授权码存入系统凭据库。打开文件夹后可搜索主题、发件人或已缓存的正文。
-3. 在阅读窗格点击附件，选择保存位置。已存在的同名文件会被保留。在写信窗格可一次选择多个附件，并单独移除。每封邮件最多 12 个附件，合计最多 16 MiB。草稿保留文件路径，发送前请保留这些文件。需要整封读取的邮件仍受 64 MiB 原文上限约束。
-4. 在主窗口使用 `Ctrl+N` 写邮件、`Ctrl+R` 回复当前邮件、`Ctrl+F` 聚焦搜索、`F5` 手动同步。后台会轮询收件箱及当前文件夹，断线后逐步延长重试间隔。
-5. 编辑中的草稿会自动保存，也可在写信窗口丢弃。点击发送后可在「发件箱」查看投递状态。网络恢复后队列会自动重试，也可手动触发。投递结果未知时，先检查是否已送达再确认重试。
-6. 勾选「关闭时留在托盘」可继续后台同步。托盘菜单提供打开主窗口、立即同步和退出。Linux 需桌面支持 StatusNotifierItem；系统通知需在桌面设置中启用。
-7. 已发送邮件由服务商自动留底，或由 Maru 使用 IMAP 留底。可在账号设置中关闭 Maru 的留底。
-
-## 邮件同步与断线恢复
-
-正文下载和后台同步分别使用独立的 IMAP 请求队列。每个客户端最多保留两条只读连接，空闲 45 秒后释放。复用的连接失效时，Maru 会在原有超时范围内重新登录并重试一次只读操作。修改已读状态、移动、删除和保存已发送副本时使用新连接，连接层不会自动重复这些写操作。
-
-在手机或网页端删除、移动邮件后，Maru 在同步原文件夹时核对服务器上的邮件编号。只有服务器明确确认邮件已不在原文件夹时，才清除该文件夹内相应的本地记录。服务器拒绝查询或返回不明确的结果时，本地记录会保留。移动后的邮件在目标文件夹下一次同步时显示。
-
-每轮最多核对一个文件夹内的 10,000 封缓存邮件。超过上限后，最近 8,000 封每轮检查，较早的邮件每轮最多检查 2,000 封，因此旧邮件的变动可能需要多轮同步才能显示。
-
-## Google 邮箱 OAuth2 登录
-
-1. 在 Google Cloud Console 创建类型为「桌面应用」的 OAuth 客户端。如果应用面向外部用户且处于测试状态，把要登录的 Gmail 账号加入测试用户。
-2. 在 Maru 数据目录创建纯文本 `.env`。Windows 默认路径为 `%LOCALAPPDATA%\Maru\.env`，设置了 `MARU_DATA_DIR` 时使用该目录。将 Google 客户端信息填入以下变量。
-
-   ```dotenv
-   MARU_GOOGLE_CLIENT_ID=你的桌面应用客户端ID
-   MARU_GOOGLE_CLIENT_SECRET=你的桌面应用客户端密钥
-   ```
-
-3. 在账号弹窗选择 Gmail 和「Google OAuth2」，点击「在浏览器中登录授权」。如果启动进程已经设置客户端 ID，Maru 优先使用该进程的客户端配置。
-
-Maru 使用系统浏览器、PKCE 和本机回调。Gmail 的 IMAP 和 SMTP 需要完整邮箱授权范围，公开分发时请遵循 Google 的验证要求。[Google 桌面应用授权](https://developers.google.com/identity/protocols/oauth2/native-app) · [Gmail IMAP/SMTP OAuth](https://developers.google.com/workspace/gmail/imap/xoauth2-protocol)
-
-## 环境变量
-
-| 变量 | 用途 |
-| --- | --- |
-| `MARU_DATA_DIR` | 指定本地 SQLite 目录。Windows 默认 `%LOCALAPPDATA%\Maru`，macOS 默认 `~/Library/Application Support/Maru`，Linux 默认 `${XDG_DATA_HOME:-~/.local/share}/maru`。 |
-| `MARU_SYNC_SECONDS` | 成功同步后的轮询间隔，默认 180 秒。接受 1 至 3600 秒。断线后按 5 秒起步、最长 300 秒指数退避，长时间暂停后立即探测。 |
-| `MARU_WINDOWS_APP_ID` | Windows 打包版本可指定已注册的通知应用标识。便携版使用系统自带通知标识，Windows 可能显示 PowerShell 为来源。 |
-
-如需用自己的邮箱手动跑协议集成测试，可在项目根目录的 `.env` 填写 `MAIL_IMAP_HOST`、`MAIL_SMTP_HOST`、`MAIL_USER` 和 `MAIL_PASS`，然后运行：
-
-```powershell
-cargo test -p mail-core --test real_mail real_mail_round_trip -- --ignored --exact
-```
-
-该测试会向自己的邮箱发送一封验证邮件。其他 TLS、端口和协议认证配置见 [PLAN.md](PLAN.md)。
-
-## Windows 11 打包和协议注册
-
-使用 Rust MSVC 工具链与带 Windows SDK 的 Visual Studio Build Tools 构建。
-
-```powershell
-cargo clippy --workspace -- -D warnings
-cargo test --workspace
-cargo build --release --locked
-```
-
-发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。发布时需核对 SDK 的分发许可，并将 `target/release/mail-app.exe`、`README.md` 和完整的 `ultralight` 子目录一起打包。解压到本机固定路径后再注册协议。缓存和凭据分别保存在用户数据目录及系统凭据库。
-
-Windows 11 22H2 起，系统可对原生窗口框架绘制 Mica。Slint 软件渲染的内容区使用 Fluent 纯色。旧系统或 DWM 拒绝材质时，应用继续使用 Fluent 纯色。主题菜单的手动浅色或深色可直接指定标题栏颜色。[Microsoft DWM 背景材质文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)
-
-以下 PowerShell 代码从含 `mail-app.exe` 的发布目录运行，将 Maru 加入当前 Windows 用户的默认应用候选项。
-
-```powershell
-$maruExe = (Resolve-Path -LiteralPath '.\mail-app.exe').Path
-$maruClass = 'HKCU:\Software\Classes\Maru.Mailto'
-$maruCommand = Join-Path $maruClass 'shell\open\command'
-$maruIcon = Join-Path $maruClass 'DefaultIcon'
-$maruCaps = 'HKCU:\Software\Maru\Capabilities'
-$maruAssociations = Join-Path $maruCaps 'URLAssociations'
-$maruRegistered = 'HKCU:\Software\RegisteredApplications'
-
-New-Item -Path $maruCommand, $maruIcon, $maruAssociations, $maruRegistered -Force | Out-Null
-Set-Item -LiteralPath $maruClass -Value 'Maru 邮件链接'
-New-ItemProperty -LiteralPath $maruClass -Name 'URL Protocol' -Value '' -Force | Out-Null
-Set-Item -LiteralPath $maruCommand -Value ('"{0}" "%1"' -f $maruExe)
-Set-Item -LiteralPath $maruIcon -Value ('"{0}",0' -f $maruExe)
-New-ItemProperty -LiteralPath $maruCaps -Name 'ApplicationName' -Value 'Maru' -Force | Out-Null
-New-ItemProperty -LiteralPath $maruCaps -Name 'ApplicationDescription' -Value 'Maru 桌面邮箱' -Force | Out-Null
-New-ItemProperty -LiteralPath $maruAssociations -Name 'mailto' -Value 'Maru.Mailto' -Force | Out-Null
-New-ItemProperty -LiteralPath $maruRegistered -Name 'Maru' -Value 'Software\Maru\Capabilities' -Force | Out-Null
-```
-
-在 Windows「设置 → 应用 → 默认应用」查找 `MAILTO`，选择 Maru。可用 `Start-Process 'mailto:test@example.test?subject=Hello%20Maru&body=Line%201%0D%0ALine%202'` 测试。已有实例会接收该链接并恢复主窗口。普通草稿和链接草稿分别保存，可从「链接草稿」恢复未发送的内容。链接只预填写信字段，发送仍由用户确认。[RFC 6068](https://www.rfc-editor.org/rfc/rfc6068)
-
-## 万封邮件查询基准
-
-```powershell
-cargo test --release -p mail-core storage::benchmark::mailbox_10000 -- --ignored --exact --nocapture
-```
-
-测试写入临时的 SQLite 文件，使用实际列表、关键词搜索和会话聚合接口查询 80 条首屏记录。输出首轮、21 轮中位数和 p95。关键词搜索测量现有 SQLite LIKE 路径。
+[构建与配置](docs/guide.md) · [开发计划](PLAN.md) · [反馈问题](https://github.com/remiliaw/Maru/issues)
