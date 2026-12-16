@@ -1,4 +1,9 @@
-# <img src="design/logo/maru-icon-32.png" width="32" height="32" alt=""> Maru 邮箱
+<p align="center">
+  <img src="design/logo/maru-badge-affinity-overhead-strong.png" width="200" height="200" alt="Maru">
+</p>
+
+<h1 align="center">Maru 邮箱</h1>
+
 
 Maru 是一款轻量的桌面邮件客户端，支持同时管理多个邮箱。
 
