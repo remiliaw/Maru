@@ -60,6 +60,33 @@ pub struct ForwardedAttachment {
     bytes: Vec<u8>,
 }
 
+impl ForwardedAttachment {
+    pub(crate) fn new(name: Option<&str>, mime: Option<&str>, bytes: Vec<u8>) -> Self {
+        let filename = name
+            .unwrap_or_default()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect::<String>();
+        let content_type = mime
+            .filter(|value| ContentType::parse(value).is_ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        Self {
+            filename: if filename.trim().is_empty() {
+                "attachment".into()
+            } else {
+                filename
+            },
+            content_type,
+            bytes,
+        }
+    }
+}
+
 /// Decode the selected parts of the original message without creating files.
 pub fn forward_attachments(
     raw: &[u8],
@@ -81,30 +108,14 @@ pub fn forward_attachments(
         if total > MAX_ATTACHMENT_BYTES {
             return Err(ServiceError::AttachmentLimit);
         }
-        let filename = part
-            .attachment_name()
-            .unwrap_or("attachment")
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("attachment")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect::<String>();
-        let content_type = part
+        let mime = part
             .content_type()
-            .and_then(|kind| Some(format!("{}/{}", kind.ctype(), kind.subtype()?)))
-            .filter(|value| ContentType::parse(value).is_ok())
-            .unwrap_or_else(|| "application/octet-stream".into());
-        decoded.push(ForwardedAttachment {
-            filename: if filename.trim().is_empty() {
-                "attachment".into()
-            } else {
-                filename
-            },
-            content_type,
-            bytes: part.decoded().into_owned(),
-        });
+            .and_then(|kind| Some(format!("{}/{}", kind.ctype(), kind.subtype()?)));
+        decoded.push(ForwardedAttachment::new(
+            part.attachment_name(),
+            mime.as_deref(),
+            part.decoded().into_owned(),
+        ));
     }
     if decoded.len() != selected.len() {
         return Err(ServiceError::AttachmentChanged);

@@ -312,6 +312,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 1, 2]
         );
+        assert_eq!(
+            db.conversation_page(Some(("a", "a-in")), "", false, 1, 2)
+                .await
+                .unwrap(),
+            scoped[1..]
+        );
         let newest = scoped
             .iter()
             .find(|row| row.header.uid == 3)
@@ -366,6 +372,13 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows[0].header.id > rows[1].header.id);
+        for row in &rows {
+            let scoped = db
+                .conversation_page(Some((&row.account_id, &row.folder_id)), "", false, 0, 10)
+                .await
+                .unwrap();
+            assert_eq!(scoped.as_slice(), std::slice::from_ref(row));
+        }
         for row in &rows {
             let expected = db
                 .search_account(&row.account_id, "100%", 0, 1)

@@ -1,13 +1,22 @@
 use super::*;
 use std::time::Instant;
 
-const MAILS: u32 = 10_000;
 const PAGE: u32 = 80;
 const RUNS: usize = 21;
 
 #[tokio::test]
 #[ignore = "manual 10,000-message SQLite benchmark"]
 async fn mailbox_10000() {
+    mailbox::<10000>().await;
+}
+
+#[tokio::test]
+#[ignore = "manual 100,000-message SQLite benchmark"]
+async fn mailbox_100000() {
+    mailbox::<100000>().await;
+}
+
+async fn mailbox<const MAILS: u32>() {
     let directory = tempfile::tempdir().unwrap();
     let db = Storage::open(directory.path().join("benchmark.sqlite"))
         .await
@@ -45,6 +54,7 @@ async fn mailbox_10000() {
         ms(start.elapsed())
     );
     let mut pages = Vec::with_capacity(RUNS);
+    let mut last_pages = Vec::new();
     let mut searches = Vec::with_capacity(RUNS);
     let mut conversations = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
@@ -54,6 +64,14 @@ async fn mailbox_10000() {
         assert_eq!(rows.len(), PAGE as usize);
         assert_eq!(rows[0].uid, MAILS);
 
+        let start = Instant::now();
+        let last = db
+            .list("bench", "inbox", "", MAILS - PAGE, PAGE)
+            .await
+            .unwrap();
+        last_pages.push(start.elapsed());
+        assert_eq!(last.len(), PAGE as usize);
+        assert_eq!(last.last().unwrap().uid, 1);
         let start = Instant::now();
         let rows = db.list("bench", "inbox", "收据", 0, PAGE).await.unwrap();
         searches.push(start.elapsed());
@@ -71,6 +89,7 @@ async fn mailbox_10000() {
     }
     for (name, mut samples) in [
         ("inbox first page", pages),
+        ("inbox last page", last_pages),
         ("keyword search (SQLite LIKE)", searches),
         ("conversation aggregation", conversations),
     ] {

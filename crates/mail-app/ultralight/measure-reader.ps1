@@ -1,4 +1,7 @@
 # Windows PowerShell 7. Run from the workspace root after building the helper.
+param([ValidateRange(1,1000)][int]$Rounds = 1)
+$frames = 60 * $Rounds
+$idleFrame = $frames + 1
 $ErrorActionPreference = 'Stop'
 $renderer = (Resolve-Path 'target/release/ultralight/maru-render.exe').Path
 $artifacts = cargo test --release --locked -p mail-app --no-run --message-format=json
@@ -14,11 +17,14 @@ if (Get-Process -Name mail-app,maru-render -ErrorAction SilentlyContinue) {
 $dir = (New-Item -ItemType Directory -Path "target/reader-run-$([guid]::NewGuid())").FullName
 $log = Join-Path $dir 'frames.log'
 $errors = Join-Path $dir 'errors.log'
+$oldRounds = $env:MARU_STRESS_ROUNDS
 $previous = $env:MARU_TEST_RENDERER
 try {
+    $env:MARU_STRESS_ROUNDS = $Rounds
     $env:MARU_TEST_RENDERER = $renderer
     $process = Start-Process -FilePath $test -ArgumentList 'cached_reader_stress','--ignored','--nocapture' -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errors
 } finally {
+    $env:MARU_STRESS_ROUNDS = $oldRounds
     $env:MARU_TEST_RENDERER = $previous
 }
 
@@ -45,8 +51,8 @@ while (!$process.HasExited) {
     }
     $line = Get-Content -LiteralPath $log -Tail 1
     if ($line -match '^frame (\d+) ') { $frame = [int]$Matches[1] }
-    if ($line -match '^latency_ms') { $frame = 60 }
-    if ($line -eq 'idle') { $frame = 61 }
+    if ($line -match '^latency_ms') { $frame = $frames }
+    if ($line -eq 'idle') { $frame = $idleFrame }
     if ($main -gt 0) {
         $samples.Add([pscustomobject]@{
             time = $clock.ElapsedMilliseconds
@@ -63,7 +69,7 @@ while (!$process.HasExited) {
 $process.WaitForExit()
 $samples | Export-Csv -Path (Join-Path $dir 'working-set.csv')
 Write-Output "Timing and byte samples saved in $dir"
-if ($process.ExitCode -ne 0 -or $frame -ne 61) {
+if ($process.ExitCode -ne 0 -or $frame -ne $idleFrame) {
     Get-Content $errors -Tail 10
     throw 'Reader benchmark did not complete all frames and the idle phase.'
 }
@@ -71,14 +77,14 @@ Get-Content $log | Select-String '^latency_ms'
 $peak = ($samples | Measure-Object combined -Maximum).Maximum
 $helperPeak = ($samples | Measure-Object helper -Maximum).Maximum
 if (!$helperPeak) { throw 'No Ultralight samples captured.' }
-$idle = ($samples | Where-Object frame -eq 61 | Measure-Object combined -Average).Average
+$idle = ($samples | Where-Object frame -eq $idleFrame | Measure-Object combined -Average).Average
 'Sampled combined peak {0:N2} MiB, post-read idle mean {1:N2} MiB' -f ($peak / 1MB), ($idle / 1MB)
 
 $ids = @($samples | Where-Object helperId -gt 0 | Select-Object -ExpandProperty helperId -Unique)
-$settled = @($samples | Where-Object frame -eq 60)
+$settled = @($samples | Where-Object frame -eq $frames)
 $warm = @($settled | Where-Object helper -gt 0)
-if (!$settled.Count -or !$warm.Count -or $ids.Count -ge 60) { throw 'Helper reuse was not observed.' }
-if ($settled[-1].helper -gt 0 -or ($samples | Where-Object { $_.frame -eq 61 -and $_.helper -gt 0 })) {
+if (!$settled.Count -or !$warm.Count -or $ids.Count -ge $frames) { throw 'Helper reuse was not observed.' }
+if ($settled[-1].helper -gt 0 -or ($samples | Where-Object { $_.frame -eq $idleFrame -and $_.helper -gt 0 })) {
     throw 'Helper did not exit after the idle timeout.'
 }
 'Observed {0} helper processes, last helper retained for about {1} ms' -f $ids.Count, ($warm[-1].time - $settled[0].time)

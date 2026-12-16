@@ -979,12 +979,8 @@ impl Backend {
                             .map(|item| AttachmentRow {
                                 name: item.filename.as_deref().unwrap_or("未命名附件").into(),
                                 id: item.content_index.to_string().into(),
-                                detail: format!(
-                                    "{}  ·  {}",
-                                    item.mime_type,
-                                    files::size_label(item.size_bytes)
-                                )
-                                .into(),
+                                detail: format!("{}  ·  {}", item.mime_type, attachment_size(item))
+                                    .into(),
                             })
                             .collect();
                         self.layout_worker.cancel();
@@ -1987,7 +1983,7 @@ impl Backend {
             rows.extend(source.attachments.iter().map(|item| AttachmentRow {
                 id: Default::default(),
                 name: item.filename.as_deref().unwrap_or("原邮件附件").into(),
-                detail: format!("原邮件 · {}", files::size_label(item.size_bytes)).into(),
+                detail: format!("原邮件 · {}", attachment_size(item)).into(),
             }));
         }
         let total = attachment_total(&active.draft.attachments).map_or_else(
@@ -2059,6 +2055,15 @@ fn valid_reply_id(value: &str) -> Option<String> {
     .then(|| format!("<{value}>"))
 }
 
+fn attachment_size(item: &mail_core::parser::ParsedAttachment) -> String {
+    let label = files::size_label(item.size_bytes);
+    if item.size_estimated {
+        format!("约 {label}")
+    } else {
+        label
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2079,6 +2084,7 @@ mod tests {
                     filename: None,
                     mime_type: "application/pdf".into(),
                     size_bytes: 123,
+                    size_estimated: false,
                     content_index: 4,
                 }],
             }),

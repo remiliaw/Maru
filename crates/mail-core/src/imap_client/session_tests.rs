@@ -15,6 +15,24 @@ async fn command(socket: &mut BufReader<DuplexStream>) -> (String, String) {
 async fn scripted(
     steps: Vec<(&'static str, &'static str)>,
 ) -> (MockSession, tokio::task::JoinHandle<()>) {
+    scripted_owned(
+        steps
+            .into_iter()
+            .map(|(a, b)| (a.to_owned(), b.to_owned()))
+            .collect(),
+    )
+    .await
+}
+
+async fn scripted_owned(
+    steps: Vec<(String, String)>,
+) -> (MockSession, tokio::task::JoinHandle<()>) {
+    scripted_iter(steps.into_iter()).await
+}
+
+async fn scripted_iter(
+    steps: impl Iterator<Item = (String, String)> + Send + 'static,
+) -> (MockSession, tokio::task::JoinHandle<()>) {
     let (client, socket) = tokio::io::duplex(4096);
     let server = tokio::spawn(async move {
         let mut socket = BufReader::new(socket);
@@ -245,4 +263,207 @@ async fn failed_reconnect_and_cancelled_read_leave_no_cached_transport() {
     });
     assert!(idle.is_none());
     server.await.unwrap();
+}
+
+#[cfg(feature = "mail-services")]
+mod selective {
+    use super::*;
+    use parts::{Payload, Section};
+    const EXAMINE: &str = "EXAMINE \"INBOX\"";
+    const SELECT: &str = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n$tag OK done\r\n";
+    const STRUCTURE: &str = "UID FETCH 9 (UID RFC822.SIZE BODYSTRUCTURE)";
+
+    fn literal(path: &str, offset: u32, body: &str) -> String {
+        format!("BODY[{path}]<{offset}> {{{}}}\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn nested_preview_omits_large_attachment_and_preserves_parser_ids() {
+        let header = "Subject: report\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n";
+        let alternative = "Content-Type: multipart/alternative; boundary=inner\r\n\r\n";
+        let text = "Content-Type: text/plain\r\n\r\n";
+        let html = "Content-Type: text/html\r\n\r\n";
+        let file = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=test.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+        let fields = [
+            ("HEADER", header),
+            ("1.MIME", alternative),
+            ("1.1.MIME", text),
+            ("1.1", "hello"),
+            ("1.2.MIME", html),
+            ("1.2", "<b>ok</b>"),
+            ("2.MIME", file),
+        ];
+        let response = fields
+            .iter()
+            .map(|(path, v)| literal(path, 0, v))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let structure = r#"((("TEXT" "PLAIN" NIL NIL NIL "7BIT" 5 1)("TEXT" "HTML" NIL NIL NIL "7BIT" 9 1) "ALTERNATIVE")("APPLICATION" "OCTET-STREAM" NIL NIL NIL "BASE64" 104857600 NIL ("ATTACHMENT" ("FILENAME" "test.bin"))) "MIXED")"#;
+        let (mut session,server)=scripted_owned(vec![
+            (EXAMINE.into(),SELECT.into()),
+            (STRUCTURE.into(),format!("* 1 FETCH (UID 9 RFC822.SIZE 104859999 BODYSTRUCTURE {structure})\r\n$tag OK done\r\n")),
+            ("UID FETCH 9 (UID BODY.PEEK[1.1]<0.6> BODY.PEEK[1.1.MIME]<0.65537> BODY.PEEK[1.2]<0.10> BODY.PEEK[1.2.MIME]<0.65537> BODY.PEEK[1.MIME]<0.65537> BODY.PEEK[2.MIME]<0.65537> BODY.PEEK[HEADER]<0.65537>)".into(),format!("* 1 FETCH (UID 9 {response})\r\n$tag OK done\r\n"))
+        ]).await;
+        let preview = parts::preview(&mut session, "INBOX", 9, 7).await.unwrap();
+        server.await.unwrap();
+        let mail = crate::parser::parse_mail(&preview.raw).unwrap();
+        assert_eq!(mail.plain_text.as_deref(), Some("hello"));
+        assert_eq!(mail.html.as_deref(), Some("<b>ok</b>"));
+        assert_eq!(mail.attachments.len(), 1);
+        let item = &mail.attachments[0];
+        assert_eq!(item.filename.as_deref(), Some("test.bin"));
+        let section = &preview.sections[&item.content_index];
+        assert_eq!(section.path, "2");
+        assert!(section.estimated_size() > 64 * 1024 * 1024);
+        let full = format!(
+            "{header}--outer\r\n{alternative}--inner\r\n{text}hello\r\n--inner\r\n{html}<b>ok</b>\r\n--inner--\r\n\r\n--outer\r\n{file}YWJj\r\n--outer--\r\n"
+        );
+        let actual = crate::parser::parse_mail(full.as_bytes()).unwrap();
+        assert_eq!(actual.attachments[0].content_index, item.content_index);
+    }
+
+    #[tokio::test]
+    async fn chunked_download_checks_offsets_and_removes_partial_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = format!("{}\r\nYW", "YWJj".repeat(131071));
+        let part = Section {
+            path: "2.3".into(),
+            octets: 524290,
+            base64: true,
+        };
+        for offset in [0, 524288] {
+            let (mut session, server) = scripted_owned(vec![
+                (EXAMINE.into(), SELECT.into()),
+                (
+                    "UID FETCH 9 (UID BODY.PEEK[2.3]<0.524288>)".into(),
+                    format!(
+                        "* 1 FETCH (UID 9 {})\r\n$tag OK done\r\n",
+                        literal("2.3", 0, &first)
+                    ),
+                ),
+                (
+                    "UID FETCH 9 (UID BODY.PEEK[2.3]<524288.2>)".into(),
+                    format!(
+                        "* 1 FETCH (UID 9 {})\r\n$tag OK done\r\n",
+                        literal("2.3", offset, "Jj")
+                    ),
+                ),
+            ])
+            .await;
+            let result =
+                parts::download(&mut session, "INBOX", 9, 7, &part, Some(dir.path())).await;
+            server.await.unwrap();
+            if offset == 0 {
+                assert!(matches!(result, Err(ServiceError::AttachmentChanged)));
+            } else {
+                let Payload::File(file) = result.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(std::fs::read(file.path()).unwrap(), b"abc".repeat(131072));
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_falls_back_but_changed_mailbox_stops() {
+        let (mut session, server) = scripted(vec![
+            (EXAMINE, SELECT),
+            (STRUCTURE, "$tag BAD unsupported\r\n"),
+            (
+                "UID FETCH 9 (UID RFC822.SIZE BODY.PEEK[]<0.67108865>)",
+                "* 1 FETCH (UID 9 RFC822.SIZE 3 BODY[]<0> {3}\r\nabc)\r\n$tag OK done\r\n",
+            ),
+            (EXAMINE, SELECT),
+        ])
+        .await;
+        assert_eq!(
+            parts::preview(&mut session, "INBOX", 9, 7)
+                .await
+                .unwrap()
+                .raw,
+            b"abc"
+        );
+        assert!(matches!(
+            parts::preview(&mut session, "INBOX", 9, 8).await,
+            Err(ServiceError::MailboxChanged)
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "manual transfer of 96 MiB Base64 over simulated IMAP"]
+    async fn large_attachment_stream() {
+        use std::io::Read;
+        const CHUNK: u32 = 512 * 1024;
+        const BLOCKS: u32 = 192;
+        let dir = tempfile::tempdir().unwrap();
+        let steps =
+            std::iter::once((EXAMINE.to_owned(), SELECT.to_owned())).chain((0..BLOCKS).map(|i| {
+                let body =
+                    base64::engine::general_purpose::STANDARD
+                        .encode(vec![i as u8; (CHUNK * 3 / 4) as usize]);
+                let offset = i * CHUNK;
+                (
+                    format!("UID FETCH 9 (UID BODY.PEEK[2]<{offset}.{CHUNK}>)"),
+                    format!(
+                        "* 1 FETCH (UID 9 {})\r\n$tag OK done\r\n",
+                        literal("2", offset, &body)
+                    ),
+                )
+            }));
+        let (mut session, server) = scripted_iter(steps).await;
+        let part = Section {
+            path: "2".into(),
+            octets: CHUNK * BLOCKS,
+            base64: true,
+        };
+        let Payload::File(file) =
+            parts::download(&mut session, "INBOX", 9, 7, &part, Some(dir.path()))
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        server.await.unwrap();
+        let path = crate::attachments::persist(file, dir.path(), "sample.bin").unwrap();
+        let mut f = std::fs::File::open(path).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 72 * 1024 * 1024);
+        let mut buf = vec![0; (CHUNK * 3 / 4) as usize];
+        for i in 0..BLOCKS {
+            f.read_exact(&mut buf).unwrap();
+            assert!(buf.iter().all(|&b| b == i as u8));
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarding_fetches_only_selected_part_and_rejects_bad_data() {
+        for (uid, body) in [(9, "YWJj"), (8, "YWJj"), (9, "ab??")] {
+            let (mut session, server) = scripted_owned(vec![
+                (EXAMINE.into(), SELECT.into()),
+                (
+                    "UID FETCH 9 (UID BODY.PEEK[4]<0.4>)".into(),
+                    format!(
+                        "* 1 FETCH (UID {uid} {})\r\n$tag OK done\r\n",
+                        literal("4", 0, body)
+                    ),
+                ),
+            ])
+            .await;
+            let part = Section {
+                path: "4".into(),
+                octets: 4,
+                base64: true,
+            };
+            let result = parts::download(&mut session, "INBOX", 9, 7, &part, None).await;
+            server.await.unwrap();
+            if uid != 9 {
+                assert!(matches!(result, Err(ServiceError::AttachmentChanged)));
+            } else if body == "ab??" {
+                assert!(matches!(result, Err(ServiceError::InvalidMessage)));
+            } else {
+                assert!(matches!(result,Ok(Payload::Bytes(bytes)) if bytes==b"abc"));
+            }
+        }
+    }
 }

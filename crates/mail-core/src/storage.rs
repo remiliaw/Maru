@@ -1,6 +1,8 @@
 //! SQLite cache owned by a dedicated worker.
 #[cfg(test)]
 mod benchmark;
+mod cache;
+use crate::imap_client::parts::Section;
 mod delivery;
 mod profiles;
 mod threads;
@@ -401,7 +403,22 @@ impl Storage {
                 m.subject LIKE ?3 ESCAPE '\' OR m.sender_name LIKE ?3 ESCAPE '\' OR
                 m.sender_address LIKE ?3 ESCAPE '\' OR m.readable_text LIKE ?3 ESCAPE '\')");
             // Rank only IDs and dates. Fetch headers and body previews after pagination.
-            let sql = if conversations {
+            let sql = if conversations && folder.is_some() && pattern.is_none() && !unread && offset<1000 {
+                // Read in date order and stop as soon as the page is full. The
+                // thread index finds the newest row and counts only this folder.
+                format!("WITH page AS (
+                    SELECT m.id AS row_id, m.date AS stamp, m.thread_id AS thread
+                    FROM messages m JOIN folders f ON f.id=m.folder_id
+                    WHERE {predicate} AND (m.thread_id IS NULL OR m.id=(
+                        SELECT t.id FROM messages t WHERE t.thread_id=m.thread_id AND t.folder_id=?2
+                        ORDER BY t.date DESC,t.id DESC LIMIT 1))
+                    ORDER BY m.date DESC,m.id DESC LIMIT ?4 OFFSET ?5
+                )
+                SELECT {columns}, CASE WHEN page.thread IS NULL THEN 1 ELSE
+                    (SELECT COUNT(*) FROM messages t WHERE t.thread_id=page.thread AND t.folder_id=?2) END
+                FROM page JOIN messages m ON m.id=page.row_id JOIN folders f ON f.id=m.folder_id
+                ORDER BY page.stamp DESC,page.row_id DESC")
+            } else if conversations {
                 format!("WITH ranked AS (
                     SELECT m.id AS row_id,m.date AS stamp,
                         COUNT(*) OVER (thread ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total,
@@ -717,9 +734,11 @@ impl Storage {
                         original_size:r.get::<_, Option<u32>>(6)?.zip(r.get(7)?),
                     }))?
                     .collect::<rusqlite::Result<_>>()?;
-                body.attachments = tx.prepare("SELECT content_index,filename,mime_type,size_bytes FROM attachments
+                cache::touch(&tx, message_id)?;
+                body.attachments = tx.prepare("SELECT content_index,filename,mime_type,size_bytes,coalesce(base64,0)
+                    FROM attachments LEFT JOIN attachment_sections USING(message_id,content_index)
                     WHERE message_id=?1 ORDER BY content_index")?.query_map([message_id], |row| Ok(ParsedAttachment {
-                        content_index: row.get(0)?, filename: row.get(1)?, mime_type: row.get(2)?, size_bytes: row.get(3)?,
+                        content_index: row.get(0)?, filename: row.get(1)?, mime_type: row.get(2)?, size_bytes: row.get(3)?, size_estimated:row.get(4)?,
                     }))?.collect::<rusqlite::Result<_>>()?;
             }
             tx.commit()?;
@@ -727,11 +746,44 @@ impl Storage {
         }).await
     }
 
+    pub(crate) async fn section(
+        &self,
+        account: &str,
+        id: i64,
+        part: u32,
+    ) -> Result<Option<(Section, Option<String>, String)>> {
+        let account = account.to_owned();
+        self.call(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT s.path,s.octets,s.base64,a.filename,a.mime_type
+            FROM attachment_sections s JOIN attachments a USING(message_id,content_index)
+            JOIN messages m ON m.id=s.message_id JOIN folders f ON f.id=m.folder_id
+            WHERE f.account_id=?1 AND s.message_id=?2 AND s.content_index=?3",
+                    params![account, id, part],
+                    |r| {
+                        Ok((
+                            Section {
+                                path: r.get(0)?,
+                                octets: r.get(1)?,
+                                base64: r.get(2)?,
+                            },
+                            r.get(3)?,
+                            r.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
     pub(crate) async fn save_body(
         &self,
         account: &str,
         id: i64,
         mail: ParsedMail,
+        sections: std::collections::BTreeMap<u32, Section>,
     ) -> Result<ParsedMail> {
         let account = account.to_owned();
         self.call(move |db| {
@@ -760,6 +812,10 @@ impl Storage {
                     insert.execute(params![id,item.content_index,item.filename,item.mime_type,item.size_bytes])?;
                 }
             }
+            for (part,section) in sections {
+                tx.execute("INSERT INTO attachment_sections VALUES(?1,?2,?3,?4,?5)",params![id,part,section.path,section.octets,section.base64])?;
+            }
+            cache::record(&tx,id,&mail)?;
             tx.commit()?;
             Ok(mail)
         }).await
@@ -816,11 +872,18 @@ fn initialize(mut db: Connection) -> Result<Connection> {
         "CREATE INDEX IF NOT EXISTS messages_unread_order
              ON messages(folder_id, date DESC, uid DESC) WHERE seen=0;
          DROP INDEX IF EXISTS messages_folder_unread;
+         CREATE TABLE IF NOT EXISTS attachment_sections (
+             message_id INTEGER NOT NULL, content_index INTEGER NOT NULL,
+             path TEXT NOT NULL, octets INTEGER NOT NULL, base64 INTEGER NOT NULL,
+             PRIMARY KEY(message_id,content_index),
+             FOREIGN KEY(message_id,content_index) REFERENCES attachments(message_id,content_index) ON DELETE CASCADE
+         );
          CREATE TABLE IF NOT EXISTS folder_scan (
              folder_id TEXT PRIMARY KEY NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
              after_uid INTEGER NOT NULL
          );",
     )?;
+    cache::initialize(&tx)?;
     tx.commit()?;
     Ok(db)
 }

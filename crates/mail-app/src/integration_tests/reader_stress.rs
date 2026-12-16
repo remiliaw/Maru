@@ -63,7 +63,9 @@ fn cached_reader_stress() {
     window.invoke_reading_size(800, 600, 1.);
     let page = window.get_messages();
     let mut samples = Vec::new();
-    for (i, row) in page.iter().enumerate() {
+    let rounds = std::env::var("MARU_STRESS_ROUNDS").map_or(1, |v| v.parse::<usize>().unwrap());
+    assert!((1..=1000).contains(&rounds));
+    for (i, row) in (0..rounds).flat_map(|_| page.iter()).enumerate() {
         let start = Instant::now();
         window.invoke_select_mail(row.id.clone());
         wait_for(&events, "cached frame", || {
@@ -86,7 +88,11 @@ fn cached_reader_stress() {
         println!("frame {} {}", i + 1, samples[i]);
     }
     samples.sort_unstable();
-    println!("latency_ms median={} p95={}", samples[29], samples[56]);
+    println!(
+        "latency_ms median={} p95={}",
+        samples[samples.len() / 2 - 1],
+        samples[samples.len() * 95 / 100 - 1]
+    );
     thread::sleep(Duration::from_millis(3400));
     window.invoke_account_view("".into());
     wait_for(&events, "release current mail", || {

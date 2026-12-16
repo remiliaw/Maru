@@ -95,6 +95,17 @@ enum Request {
         limit: u32,
         reply: Reply<Vec<ImapHeader>>,
     },
+    #[cfg(feature = "mail-services")]
+    Preview(String, u32, u32, Reply<parts::Preview>),
+    #[cfg(feature = "mail-services")]
+    Download(
+        String,
+        u32,
+        u32,
+        parts::Section,
+        Option<std::path::PathBuf>,
+        Reply<parts::Payload>,
+    ),
     Raw {
         folder: String,
         uid: u32,
@@ -295,7 +306,7 @@ impl ImapClient {
             }
             | Request::SentCopy(..) => &self.background,
             #[cfg(feature = "mail-services")]
-            Request::Delta { .. } => &self.background,
+            Request::Delta { .. } | Request::Download(..) => &self.background,
             _ => &self.requests,
         };
         queue
@@ -446,6 +457,33 @@ impl Worker {
                     self.read(&mut idle, reply, self.deadline, async |session| {
                         recent(session, &folder, limit).await
                     })
+                    .await
+                }
+                #[cfg(feature = "mail-services")]
+                Request::Preview(folder, uid, validity, reply) => {
+                    self.read(&mut idle, reply, long, async |session| {
+                        parts::preview(session, &folder, uid, validity).await
+                    })
+                    .await
+                }
+                #[cfg(feature = "mail-services")]
+                Request::Download(folder, uid, validity, section, dir, reply) => {
+                    self.read(
+                        &mut idle,
+                        reply,
+                        long.max(Duration::from_secs(300)),
+                        async |session| {
+                            parts::download(
+                                session,
+                                &folder,
+                                uid,
+                                validity,
+                                &section,
+                                dir.as_deref(),
+                            )
+                            .await
+                        },
+                    )
                     .await
                 }
                 Request::Raw {
@@ -900,6 +938,13 @@ async fn raw_at<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     if validity.is_some() && validity != mailbox.validity {
         return Err(ServiceError::MailboxChanged);
     }
+    raw_selected(session, uid).await
+}
+
+async fn raw_selected<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut Session<T>,
+    uid: u32,
+) -> Result<Vec<u8>> {
     const LIMIT: usize = 64 * 1024 * 1024;
     let command = format!(
         "UID FETCH {uid} (UID RFC822.SIZE BODY.PEEK[]<0.{}>)",
@@ -1369,6 +1414,8 @@ async fn run_tagged<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     Err(ServiceError::Network(ErrorKind::UnexpectedEof))
 }
 
+#[cfg(feature = "mail-services")]
+pub(crate) mod parts;
 #[cfg(test)]
 mod session_tests;
 

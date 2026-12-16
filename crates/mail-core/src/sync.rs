@@ -1,6 +1,7 @@
 //! Incremental IMAP synchronization and on-demand message loading.
 use std::path::{Path, PathBuf};
 mod batch;
+use crate::imap_client::parts::{Payload, Preview};
 pub use batch::{BatchAction, BatchResult, MAX_BATCH};
 use thiserror::Error;
 
@@ -63,6 +64,14 @@ impl SyncEngine {
         part_id: u32,
         path: PathBuf,
     ) -> Result<PathBuf, SyncError> {
+        let directory = attachments::validate_destination(&path)?.to_owned();
+        if let Some((file, _)) = self.download_file(id, part_id, directory).await? {
+            return Ok(
+                tokio::task::spawn_blocking(move || attachments::persist_as(file, &path))
+                    .await
+                    .map_err(|_| ServiceError::WorkerUnavailable)??,
+            );
+        }
         let raw = self.attachment_source(id).await?;
         Ok(
             tokio::task::spawn_blocking(move || attachments::save_as(&raw, part_id, &path))
@@ -77,6 +86,17 @@ impl SyncEngine {
         part_id: u32,
         directory: &Path,
     ) -> Result<PathBuf, SyncError> {
+        if let Some((file, name)) = self
+            .download_file(id, part_id, directory.to_owned())
+            .await?
+        {
+            let dir = directory.to_owned();
+            return Ok(tokio::task::spawn_blocking(move || {
+                attachments::persist(file, &dir, &name)
+            })
+            .await
+            .map_err(|_| ServiceError::WorkerUnavailable)??);
+        }
         let raw = self.attachment_source(id).await?;
         let directory = directory.to_owned();
         Ok(
@@ -86,11 +106,77 @@ impl SyncEngine {
         )
     }
 
+    async fn download_file(
+        &self,
+        id: i64,
+        part: u32,
+        dir: PathBuf,
+    ) -> Result<Option<(tempfile::NamedTempFile, String)>, SyncError> {
+        let Some((section, name, _)) = self
+            .storage
+            .section(&self.imap.account_id, id, part)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let loc = self
+            .storage
+            .locate_message(&self.imap.account_id, id)
+            .await?;
+        let Payload::File(file) = self.imap.download(&loc, section, Some(dir)).await? else {
+            return Err(ServiceError::Protocol.into());
+        };
+        Ok(Some((file, name.unwrap_or_default())))
+    }
+
     pub async fn forward_attachments(
         &self,
         id: i64,
         selected: Vec<u32>,
     ) -> Result<Vec<crate::smtp_client::ForwardedAttachment>, SyncError> {
+        use crate::smtp_client::{ForwardedAttachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
+        if selected.is_empty() {
+            return Ok(vec![]);
+        }
+        if selected.len() > MAX_ATTACHMENTS {
+            return Err(ServiceError::AttachmentLimit.into());
+        }
+        let mut parts = std::collections::BTreeMap::new();
+        for &part in &selected {
+            if let Some(section) = self
+                .storage
+                .section(&self.imap.account_id, id, part)
+                .await?
+                && parts.insert(part, section).is_some()
+            {
+                return Err(ServiceError::AttachmentChanged.into());
+            }
+        }
+        if parts.len() == selected.len() {
+            let loc = self
+                .storage
+                .locate_message(&self.imap.account_id, id)
+                .await?;
+            let mut forwarded = Vec::new();
+            let mut left = MAX_ATTACHMENT_BYTES;
+            for (_, (section, name, mime)) in parts {
+                if section.estimated_size() > left + 2 {
+                    return Err(ServiceError::AttachmentLimit.into());
+                }
+                let Payload::Bytes(bytes) = self.imap.download(&loc, section, None).await? else {
+                    return Err(ServiceError::Protocol.into());
+                };
+                left = left
+                    .checked_sub(bytes.len() as u64)
+                    .ok_or(ServiceError::AttachmentLimit)?;
+                forwarded.push(ForwardedAttachment::new(
+                    name.as_deref(),
+                    Some(&mime),
+                    bytes,
+                ));
+            }
+            return Ok(forwarded);
+        }
         let raw = self.attachment_source(id).await?;
         Ok(tokio::task::spawn_blocking(move || {
             crate::smtp_client::forward_attachments(&raw, &selected)
@@ -151,14 +237,19 @@ impl SyncEngine {
 
     /// Fetch details missing from a body cached before conversation/media indexing.
     pub async fn refresh_message_details(&self, id: i64) -> Result<ParsedMail, SyncError> {
-        let raw = self.attachment_source(id).await?;
-        let mail = tokio::task::spawn_blocking(move || parse_mail(&raw))
-            .await
-            .map_err(|_| ServiceError::WorkerUnavailable)??;
-        Ok(self
+        let state = self
             .storage
-            .save_body(&self.imap.account_id, id, mail)
-            .await?)
+            .locate_message(&self.imap.account_id, id)
+            .await?;
+        load_body(
+            &self.storage,
+            &self.imap,
+            id,
+            &state.remote_name,
+            state.uid,
+            state.validity,
+        )
+        .await
     }
 
     /// A cached body can open offline. Uncached bodies are fetched with the
@@ -180,7 +271,8 @@ trait MailboxSource {
         cursor: Option<(u32, u32)>,
         cached: Vec<u32>,
     ) -> Result<FolderDelta, ServiceError>;
-    async fn raw(&self, folder: &str, uid: u32, validity: u32) -> Result<Vec<u8>, ServiceError>;
+    async fn preview(&self, folder: &str, uid: u32, validity: u32)
+    -> Result<Preview, ServiceError>;
 }
 
 impl MailboxSource for ImapClient {
@@ -197,8 +289,13 @@ impl MailboxSource for ImapClient {
         self.folder_delta(folder, cursor, cached).await
     }
 
-    async fn raw(&self, folder: &str, uid: u32, validity: u32) -> Result<Vec<u8>, ServiceError> {
-        self.fetch_raw_at(folder, uid, Some(validity)).await
+    async fn preview(
+        &self,
+        folder: &str,
+        uid: u32,
+        validity: u32,
+    ) -> Result<Preview, ServiceError> {
+        ImapClient::preview(self, folder, uid, validity).await
     }
 }
 
@@ -264,16 +361,41 @@ async fn open_message(
             cache_hit: true,
         });
     }
-    let raw = source
-        .raw(&state.remote_name, state.uid, state.validity)
-        .await?;
-    let mail = tokio::task::spawn_blocking(move || parse_mail(&raw))
-        .await
-        .map_err(|_| ServiceError::WorkerUnavailable)??;
     Ok(OpenedMail {
-        mail: storage.save_body(source.account_id(), id, mail).await?,
+        mail: load_body(
+            storage,
+            source,
+            id,
+            &state.remote_name,
+            state.uid,
+            state.validity,
+        )
+        .await?,
         cache_hit: false,
     })
+}
+
+async fn load_body(
+    storage: &Storage,
+    source: &impl MailboxSource,
+    id: i64,
+    folder: &str,
+    uid: u32,
+    validity: u32,
+) -> Result<ParsedMail, SyncError> {
+    let Preview { raw, sections } = source.preview(folder, uid, validity).await?;
+    let mut mail = tokio::task::spawn_blocking(move || parse_mail(&raw))
+        .await
+        .map_err(|_| ServiceError::WorkerUnavailable)??;
+    for item in &mut mail.attachments {
+        if let Some(section) = sections.get(&item.content_index) {
+            item.size_bytes = section.estimated_size();
+            item.size_estimated = section.base64;
+        }
+    }
+    Ok(storage
+        .save_body(source.account_id(), id, mail, sections)
+        .await?)
 }
 
 #[cfg(test)]
@@ -318,15 +440,26 @@ mod tests {
             );
             next.delta
         }
-        async fn raw(
+        async fn preview(
             &self,
             folder: &str,
             uid: u32,
             validity: u32,
-        ) -> Result<Vec<u8>, ServiceError> {
+        ) -> Result<Preview, ServiceError> {
             assert_eq!((folder, uid, validity), ("INBOX", 100, 7));
             self.body_fetches.set(self.body_fetches.get() + 1);
-            Ok(include_bytes!("../tests/fixtures/attachment.eml").to_vec())
+            let raw = include_bytes!("../tests/fixtures/attachment.eml").to_vec();
+            let index = parse_mail(&raw).unwrap().attachments[0].content_index;
+            let mut sections = std::collections::BTreeMap::new();
+            sections.insert(
+                index,
+                crate::imap_client::parts::Section {
+                    path: "2".into(),
+                    octets: 8,
+                    base64: true,
+                },
+            );
+            Ok(Preview { raw, sections })
         }
     }
 
@@ -541,6 +674,23 @@ mod tests {
                 let again = open_message(&reopened, &source, first_id).await.unwrap();
                 assert!(again.cache_hit);
                 assert_eq!(again.mail, cached);
+                let item = &cached.attachments[0];
+                assert!(item.size_estimated);
+                let part = item.content_index;
+                let (remote, name, _) = reopened
+                    .section("account", first_id, part)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(remote.path, "2");
+                assert_eq!(name, item.filename);
+                assert!(
+                    reopened
+                        .section("other", first_id, part)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
                 assert_eq!(source.body_fetches.get(), 1);
                 assert_eq!(
                     db.list("account", "inbox", "preferRED plain", 0, 10)
@@ -617,7 +767,8 @@ mod tests {
                 assert_ne!(first_id, reset[0].id);
                 assert!(!reset[0].body_cached);
                 assert!(matches!(
-                    db.save_body("account", first_id, cached).await,
+                    db.save_body("account", first_id, cached, Default::default())
+                        .await,
                     Err(StorageError::Stale)
                 ));
                 let inspect = Connection::open(path).unwrap();
@@ -629,6 +780,12 @@ mod tests {
                     .unwrap();
                 assert_eq!(mode, "wal");
                 assert_eq!(attachments, 0);
+                assert!(
+                    db.section("account", first_id, part)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
             });
     }
 }

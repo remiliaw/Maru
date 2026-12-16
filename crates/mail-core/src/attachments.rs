@@ -25,14 +25,23 @@ pub(crate) fn save(raw: &[u8], part_id: u32, directory: &Path) -> Result<PathBuf
         .attachments()
         .find(|part| part.id() == part_id)
         .ok_or(AttachmentError::NotFound)?;
-    let name = safe_filename(attachment.attachment_name().unwrap_or_default());
+    let name = attachment.attachment_name().unwrap_or_default();
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&attachment.decoded())?;
+    persist(file, directory, name)
+}
+
+pub(crate) fn persist(
+    mut file: tempfile::NamedTempFile,
+    directory: &Path,
+    name: &str,
+) -> Result<PathBuf, AttachmentError> {
+    let name = safe_filename(name);
     let (stem, extension) = name
         .rsplit_once('.')
         .map_or((name.as_str(), String::new()), |(stem, extension)| {
             (stem, format!(".{extension}"))
         });
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(&attachment.decoded())?;
     file.flush()?;
     for counter in 0..1000 {
         let candidate = if counter == 0 {
@@ -89,14 +98,7 @@ pub fn safe_filename(name: &str) -> String {
 
 /// Saves at the path chosen by the user, without overwriting an existing file.
 pub(crate) fn save_as(raw: &[u8], part_id: u32, path: &Path) -> Result<PathBuf, AttachmentError> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or(AttachmentError::NameUnavailable)?;
-    if !path.is_absolute() || safe_filename(name) != name {
-        return Err(AttachmentError::NameUnavailable);
-    }
-    let directory = path.parent().ok_or(AttachmentError::NameUnavailable)?;
+    let directory = validate_destination(path)?;
     let mail = MessageParser::default()
         .parse(raw)
         .ok_or(AttachmentError::NotFound)?;
@@ -106,6 +108,26 @@ pub(crate) fn save_as(raw: &[u8], part_id: u32, path: &Path) -> Result<PathBuf, 
         .ok_or(AttachmentError::NotFound)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(&attachment.decoded())?;
+    persist_as(file, path)
+}
+
+pub(crate) fn validate_destination(path: &Path) -> Result<&Path, AttachmentError> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(AttachmentError::NameUnavailable)?;
+    if !path.is_absolute() || safe_filename(name) != name {
+        return Err(AttachmentError::NameUnavailable);
+    }
+    let directory = path.parent().ok_or(AttachmentError::NameUnavailable)?;
+    Ok(directory)
+}
+
+pub(crate) fn persist_as(
+    mut file: tempfile::NamedTempFile,
+    path: &Path,
+) -> Result<PathBuf, AttachmentError> {
+    validate_destination(path)?;
     file.flush()?;
     file.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(path.to_owned())

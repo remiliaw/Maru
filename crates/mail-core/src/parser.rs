@@ -43,6 +43,9 @@ pub struct ParsedAttachment {
     pub filename: Option<String>,
     pub mime_type: String,
     pub size_bytes: u64,
+    /// BODYSTRUCTURE reports encoded octets, including Base64 line breaks.
+    #[serde(default)]
+    pub size_estimated: bool,
     /// mail-parser part ID within this RFC822 message.
     pub content_index: u32,
 }
@@ -123,6 +126,7 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, ParseError> {
                 .and_then(|kind| Some(format!("{}/{}", kind.ctype(), kind.subtype()?)))
                 .unwrap_or_else(|| "application/octet-stream".into()),
             size_bytes: part.decoded_len() as u64,
+            size_estimated: false,
             content_index: part.id(),
         })
         .collect();

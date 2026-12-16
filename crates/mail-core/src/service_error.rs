@@ -42,6 +42,8 @@ pub enum ServiceError {
     AttachmentLimit,
     #[error("附件不可读取或大小已变化，请重新添加")]
     AttachmentChanged,
+    #[error("无法写入附件临时文件，请检查保存位置和可用空间")]
+    AttachmentWrite,
     #[error("邮件原文超过客户端的 64 MiB 读取上限")]
     MessageTooLarge,
     #[error("找不到指定 UID 的邮件")]
