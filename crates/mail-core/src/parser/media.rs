@@ -9,7 +9,7 @@ use super::{dom, invisible};
 const MAX_IMAGES: usize = 6;
 const THUMB_WIDTH: u32 = 160;
 const THUMB_HEIGHT: u32 = 100;
-const MAX_COMPRESSED: usize = 2 * 1024 * 1024;
+pub(super) const MAX_COMPRESSED: usize = 2 * 1024 * 1024;
 const MAX_SIDE: u32 = 3072;
 const MAX_PIXELS: u64 = 4_000_000;
 const MAX_LINKS: usize = 64;
@@ -358,13 +358,10 @@ mod tests {
         let (small, size) = thumbnail(&encoded_small).unwrap();
         assert_eq!(small.dimensions(), size);
         assert!(thumbnail(&vec![0; MAX_COMPRESSED + 1]).is_none());
-        let mut exports = crate::parser::HtmlExports::default();
         let first = &parsed.inline_images[0];
-        let path = exports.export_inline_image_to_temp(first).unwrap();
-        let pixels = image::open(&path).unwrap().into_rgba8();
-        assert_eq!(pixels.as_raw(), &first.rgba);
-        drop(exports);
-        assert!(!path.exists());
+        let preview = crate::parser::browser::Preview::image(first).unwrap();
+        let html = preview.render(&[]).unwrap();
+        assert!(html.contains("data:image/png;base64,"));
     }
 
     #[test]

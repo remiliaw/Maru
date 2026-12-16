@@ -120,7 +120,10 @@ impl Backend {
             self.delivery_cursor %= self.profiles.len();
             let (config, _) = &self.profiles[self.delivery_cursor];
             self.delivery_cursor += 1;
-            if !due.contains(&config.id) {
+            if !due.contains(&config.id)
+                || self.reauthorize.contains(&config.id)
+                || self.login.as_ref().is_some_and(|(id, _)| id == &config.id)
+            {
                 continue;
             }
             let (Some(imap), Some(auth)) = (self.imap_for(&config.id), self.auth_for(&config.id))
@@ -136,10 +139,11 @@ impl Backend {
                 }
             };
             let db = self.db.clone();
+            let store = self.accounts.credentials();
             let config = config.clone();
             self.sending = true;
             self.tasks.spawn(async move {
-                Completion::Sent(deliver(db, config, imap, auth, delivery).await)
+                Completion::Sent(deliver(db, config, imap, auth, store, delivery).await)
             });
             self.update_outbox().await;
             break;
@@ -152,6 +156,7 @@ async fn deliver(
     config: AccountConfig,
     imap: ImapClient,
     auth: AuthMethod,
+    store: Arc<dyn CredentialStore>,
     task: Delivery,
 ) -> Result<&'static str> {
     let copy = !config.disable_sent_copy && !config.smtp_auto_saves_sent;
@@ -160,7 +165,7 @@ async fn deliver(
             send_prepared(
                 &config.smtp,
                 &config.id,
-                Arc::new(KeyringCredentialStore),
+                store,
                 auth,
                 &task.mail,
                 files::TRANSFER_DEADLINE,

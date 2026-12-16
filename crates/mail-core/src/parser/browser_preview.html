@@ -1,118 +1,193 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: http:; frame-src data:; base-uri 'none'; form-action 'none'">
 <title>Maru 邮件预览</title>
 <style>
-    :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
-    body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
-    header { padding: 0.75rem 1rem; border-bottom: 1px solid GrayText; }
-    p { margin: 0.4rem 0; }
-    button { font: inherit; padding: 0.35rem 0.65rem; margin: 0.25rem 0.4rem 0.25rem 0; }
-    dialog { max-width: min(28rem, 80vw); }
-    main { flex: 1; display: flex; }
-    iframe { width: 100%; min-height: 70vh; border: 0; }
+:root { color-scheme:light dark; font:15px/1.6 "Segoe UI",system-ui,sans-serif }
+body { margin:0; display:flex; flex-direction:column; height:100vh }
+header { padding:12px 20px; border-bottom:1px solid #8885; overflow:auto; max-height:45vh }
+strong { font-size:18px }
+p { margin:4px 0; overflow-wrap:anywhere }
+button { font:inherit; padding:5px 12px; border-radius:5px; border:1px solid #8886; margin:4px 6px 4px 0; overflow-wrap:anywhere }
+button:enabled:hover { background:#8883 }
+#accept { color:white; background:#0067b8 }
+dialog { max-width:min(32rem,80vw); border:1px solid #8885; border-radius:10px }
+dialog::backdrop { background:#0005 }
+main { flex:1; min-height:0 }
+iframe { width:100%; height:100%; border:0 }
+#links { max-height:8em; overflow:auto }
 </style>
-<script>
-document.addEventListener("DOMContentLoaded", () => {
-    const [offline, withImages, original] =
-        document.getElementById("mail-payload").textContent.split("\n");
-    const imageButton = document.getElementById("images");
-    const scriptButton = document.getElementById("scripts");
-    const enableAllButton = document.getElementById("enable-all");
-    const preview = document.getElementById("preview");
-    const confirmation = document.getElementById("confirmation");
-    const confirmButton = document.getElementById("accept");
-    let imagesEnabled = false;
-    let scriptsEnabled = false;
-
-    function render() {
-        const iframe = document.createElement("iframe");
-        iframe.title = "邮件正文";
-        iframe.referrerPolicy = "no-referrer";
-        iframe.setAttribute("sandbox", scriptsEnabled
-            ? "allow-scripts"
-            : "allow-popups allow-popups-to-escape-sandbox");
-
-        const images = imagesEnabled ? "https: http:" : "'none'";
-        const scripts = scriptsEnabled ? "'unsafe-inline'" : "'none'";
-        const csp = `default-src 'none'; img-src ${images}; script-src ${scripts}; `
-            + "style-src 'unsafe-inline'; frame-src 'none'; base-uri 'none'; form-action 'none'";
-        const head = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
-            + `<meta http-equiv="Content-Security-Policy" content="${csp}">`
-            + (scriptsEnabled ? "" : '<base target="_blank">')
-            + "<style>:root{color-scheme:light dark}body{overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>";
-        const payload = scriptsEnabled ? original : imagesEnabled ? withImages : offline;
-        iframe.src = "data:text/html;base64," + btoa(head + atob(payload));
-        preview.replaceChildren(iframe);
-
-        imageButton.textContent = imagesEnabled ? "阻止远程图片" : "加载远程图片";
-        scriptButton.textContent = scriptsEnabled ? "停止邮件脚本" : "运行邮件脚本";
-        enableAllButton.disabled = imagesEnabled && scriptsEnabled;
-        document.getElementById("status").textContent =
-            `远程图片${imagesEnabled ? "已启用" : "已阻止"} · 邮件脚本${scriptsEnabled ? "已启用" : "已停用"}`;
-    }
-
-    function confirmEnable(label, warning, enable) {
-        document.getElementById("warning").textContent = warning;
-        confirmButton.textContent = label;
-        confirmButton.onclick = () => {
-            confirmation.close();
-            enable();
-        };
-        confirmation.showModal();
-    }
-    document.getElementById("cancel").addEventListener("click", () => confirmation.close());
-
-    imageButton.addEventListener("click", () => {
-        if (imagesEnabled) {
-            imagesEnabled = false;
-            render();
-        } else {
-            confirmEnable("加载图片", "加载远程图片可能让发件人知道你已打开邮件。仅为当前预览加载？", () => {
-                imagesEnabled = true;
-                render();
-            });
-        }
-    });
-    scriptButton.addEventListener("click", () => {
-        if (scriptsEnabled) {
-            scriptsEnabled = false;
-            render();
-        } else {
-            confirmEnable("运行脚本", "邮件脚本可能篡改预览内容、伪装登录提示或让页面卡顿。仅在隔离框架中运行当前邮件的内联脚本？", () => {
-                scriptsEnabled = true;
-                render();
-            });
-        }
-    });
-    enableAllButton.addEventListener("click", () => {
-        confirmEnable("全部启用", "加载远程图片可能让发件人知道你已打开邮件。邮件脚本可能篡改预览内容、伪装登录提示或让页面卡顿。仅为当前预览加载远程图片，并在隔离框架中运行内联脚本？", () => {
-            imagesEnabled = true;
-            scriptsEnabled = true;
-            render();
-        });
-    });
-    render();
-});
-</script>
-</head>
-<body>
 <header>
-    <strong>Maru 邮件预览</strong>
-    <p id="status" role="status">远程图片已阻止 · 邮件脚本已停用</p>
-    <button id="images" type="button">加载远程图片</button>
-    <button id="scripts" type="button">运行邮件脚本</button>
-    <button id="enable-all" type="button">全部启用</button>
-    <noscript><p>此预览需要浏览器允许 Maru 本地预览页的脚本。</p></noscript>
+<strong>Maru 邮件预览</strong>
+<p id="status" role="status">远程图片已阻止 · 邮件脚本已停用</p>
+<button id="images" disabled>加载远程图片</button>
+<button id="scripts" disabled>运行邮件脚本</button>
+<button id="enable-all" disabled>全部启用</button>
+<small>加载图片可能暴露阅读行为。脚本可能伪造内容或造成卡顿。</small>
+<p id="notice" role="alert"></p>
+<details hidden><summary>邮件链接</summary><div id="links"></div></details>
+<noscript>此预览需要浏览器允许 Maru 本地预览页的脚本。</noscript>
 </header>
-<dialog id="confirmation" aria-labelledby="confirmation-title" aria-describedby="warning">
-    <strong id="confirmation-title">确认预览权限</strong>
-    <p id="warning"></p>
-    <button id="accept" type="button"></button>
-    <button id="cancel" type="button" autofocus>取消</button>
+<dialog id="confirmation">
+<strong>确认预览权限</strong>
+<p id="warning"></p>
+<button id="accept"></button><button id="cancel" autofocus>取消</button>
 </dialog>
 <main id="preview"></main>
+<script nonce="__NONCE__">
+"use strict";
+const byId = id => document.getElementById(id);
+const dialog = byId("confirmation"), preview = byId("preview");
+const images = byId("images"), scripts = byId("scripts"), all = byId("enable-all");
+const key = location.hash.slice(1);
+let offline, online, count, loaded, hasScripts, code = "", pictures = false;
+let request, generation = 0;
+
+async function get(route, signal) {
+    const response = await fetch("/" + route, {
+        method:"POST", headers:{"X-Maru":key}, mode:"same-origin",
+        credentials:"omit", redirect:"error", cache:"no-store", signal
+    });
+    if (!response.ok) throw Error();
+    return response;
+}
+
+// This fixed bootstrap runs inside the opaque frame. Mail code only runs
+// in a dedicated worker, with no Window, location navigation or DOM access.
+function bootstrap() {
+    addEventListener("message", event => {
+        if (event.source !== parent || typeof event.data !== "string") return;
+        const facade = 'const document = { write(value) { postMessage(String(value)); } };\n';
+        const url = URL.createObjectURL(new Blob([facade, event.data], {type:"text/javascript"}));
+        const worker = new Worker(url);
+        URL.revokeObjectURL(url);
+        const stop = () => worker.terminate();
+        setTimeout(stop, 2000);
+        addEventListener("pagehide", stop, {once:true});
+        let remaining = 8192;
+        worker.onmessage = ({data}) => {
+            if (typeof data !== "string" || data.length > remaining || !data.length) return stop();
+            remaining -= data.length;
+            document.body.append(document.createTextNode(data));
+        };
+    }, {once:true});
+}
+
+function render() {
+    const frame = document.createElement("iframe");
+    frame.title = "邮件正文";
+    frame.referrerPolicy = "no-referrer";
+    frame.setAttribute("sandbox", code ? "allow-scripts" : "");
+    const policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; "
+        + "frame-src 'none'; object-src 'none'; media-src 'none'; font-src 'none'; base-uri 'none'; "
+        + "form-action 'none'; script-src " + (code ? "'nonce-__NONCE__'; worker-src blob:" : "'none'; worker-src 'none'");
+    const init = code ? '<script nonce="__NONCE__">(' + bootstrap.toString() + ')()<\/script>' : "";
+    const source = code;
+    if (source) frame.onload = () => {
+        if (frame.isConnected) frame.contentWindow.postMessage(source, "*");
+    };
+    frame.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'
+        + policy + '"><meta name="referrer" content="no-referrer">' + init
+        + '<style>body{overflow-wrap:anywhere}img{max-width:100%;height:auto}</style><body>'
+        + (pictures && online ? online : offline);
+    preview.replaceChildren(frame);
+    controls();
+}
+
+function controls() {
+    images.disabled = !count || (!!request && !pictures);
+    scripts.disabled = !hasScripts || (!!request && !code);
+    all.disabled = !count || !hasScripts || !!request || (pictures && !!code);
+    images.textContent = pictures ? "阻止远程图片" : "加载远程图片";
+    scripts.textContent = code ? "停止邮件脚本" : "运行邮件脚本";
+    byId("status").textContent = "远程图片" + (!pictures ? "已阻止" : request ? "加载中" : "已加载 " + loaded + "/" + count)
+        + " · 邮件脚本" + (code ? "已授权（限时 2 秒）" : "已停用");
+}
+
+function confirmAction(label, text, action) {
+    byId("warning").textContent = text;
+    const accept = byId("accept");
+    accept.textContent = label;
+    accept.onclick = event => {
+        if (!event.isTrusted) return;
+        dialog.close();
+        action();
+    };
+    dialog.showModal();
+}
+byId("cancel").onclick = () => dialog.close();
+const failed = "预览已失效或内容超限，请回到 Maru 重新查看原版。";
+async function enable(withImages, withScripts) {
+    const version = ++generation;
+    const job = new AbortController();
+    request = job;
+    controls();
+    byId("notice").textContent = "";
+    try {
+        if (withScripts && !code) {
+            const source = await (await get("scripts", job.signal)).text();
+            if (version !== generation) return;
+            code = source;
+        }
+        if (withImages && !pictures) {
+            pictures = true;
+            controls();
+            if (!online) {
+                const result = await (await get("images", job.signal)).json();
+                if (version !== generation) return;
+                online = result[0];
+                loaded = result[3];
+            }
+        }
+    } catch {
+        if (version !== generation) return;
+        pictures = false;
+        byId("notice").textContent = failed;
+    } finally {
+        if (version === generation) {
+            request = null;
+            render();
+        }
+    }
+}
+function disable(image) {
+    ++generation;
+    request?.abort();
+    request = null;
+    if (image || !online) pictures = false;
+    if (!image) code = "";
+    render();
+}
+const imageRisk = "Maru 将请求本邮件的受限 HTTPS 图片，发件人可能得知你的 IP 地址和阅读时间。";
+const scriptRisk = "内联脚本可能伪造内容、诱导登录或造成卡顿。仅在隔离框架的限时 Worker 中运行，支持纯文本输出，不支持直接操作网页。";
+images.onclick = () => pictures ? disable(true) : confirmAction("加载图片", imageRisk, () => enable(true,false));
+scripts.onclick = () => code ? disable(false) : confirmAction("运行脚本", scriptRisk, () => enable(false,true));
+all.onclick = () => confirmAction("全部启用", imageRisk + scriptRisk + "确认同时启用？", () => enable(true,true));
+
+addEventListener("pagehide", () => {
+    ++generation;
+    request?.abort();
+    preview.replaceChildren();
+    code = "";
+    online = null;
+    pictures = false;
+});
+addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+(async () => {
+    try {
+        const data = await (await get("read")).json();
+        [offline, , count, loaded, hasScripts] = data;
+        for (const url of data[1]) {
+            const button = document.createElement("button");
+            button.textContent = url;
+            button.onclick = () => confirmAction("打开链接", "外部网站将获知你的访问。确认打开 " + url + "？",
+                () => window.open(url,"_blank","noopener,noreferrer"));
+            byId("links").append(button);
+            byId("links").parentElement.hidden = false;
+        }
+        render();
+    } catch { byId("notice").textContent = failed; }
+})();
+</script>
+</html>

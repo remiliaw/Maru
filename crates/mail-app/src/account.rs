@@ -3,17 +3,14 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use mail_core::{
     AccountConfig, OAuthProvider, ServerConfig,
-    credentials::{
-        AuthMethod, CredentialService, CredentialStore, KeyringCredentialStore,
-        MemoryCredentialStore, Secret,
-    },
+    credentials::{AuthMethod, CredentialService, CredentialStore, MemoryCredentialStore, Secret},
     imap_client::ImapClient,
+    oauth::Binding,
     providers::{
         AuthMethod as PresetAuth, ProviderPreset, SecurityMode, detect_provider_by_email,
         list_all_presets, requires_imap_id_for_host,
     },
     smtp_client,
-    storage::Storage,
 };
 
 use slint::{ModelRc, SharedString, VecModel};
@@ -210,11 +207,7 @@ fn parse_servers(form: &AccountForm) -> Result<AccountConfig> {
     })
 }
 
-pub fn client(account: &AccountConfig, auth: AuthMethod) -> Result<ImapClient> {
-    imap_client(account, Arc::new(KeyringCredentialStore), auth)
-}
-
-fn imap_client(
+pub fn client(
     account: &AccountConfig,
     credentials: Arc<dyn CredentialStore>,
     auth: AuthMethod,
@@ -234,81 +227,33 @@ pub struct VerifiedAccount {
     pub supplied: Secret,
 }
 
-pub async fn verify(account: AccountConfig, supplied: Secret) -> Result<VerifiedAccount> {
-    let memory = Arc::new(MemoryCredentialStore::default());
-    for service in [CredentialService::Imap, CredentialService::Smtp] {
-        let secret = if supplied.expose().is_empty() {
-            let id = account.id.clone();
-            tokio::task::spawn_blocking(move || KeyringCredentialStore.get(&id, service))
-                .await??
-                .context("请输入此邮箱的应用密码或授权码")?
-        } else {
-            supplied.clone()
-        };
-        memory.save(&account.id, service, &secret)?;
-    }
-    let imap = imap_client(&account, memory.clone(), AuthMethod::Password)?;
+pub async fn verify(
+    account: AccountConfig,
+    supplied: Secret,
+    saved: Arc<dyn CredentialStore>,
+) -> Result<VerifiedAccount> {
+    let (store, auth) = if supplied.expose().is_empty() {
+        (
+            saved,
+            AuthMethod::BoundPassword(Arc::new(Binding::new(&account, None))),
+        )
+    } else {
+        let memory: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::default());
+        for service in [CredentialService::Imap, CredentialService::Smtp] {
+            memory.save(&account.id, service, &supplied)?;
+        }
+        (memory, AuthMethod::Password)
+    };
+    let imap = client(&account, store.clone(), auth.clone())?;
     tokio::try_join!(
         async { imap.check_connection().await.context("IMAP 测试失败") },
         async {
-            smtp_client::check_connection(
-                &account.smtp,
-                &account.id,
-                memory,
-                AuthMethod::Password,
-                DEADLINE,
-            )
-            .await
-            .context("SMTP 测试失败")
+            smtp_client::check_connection(&account.smtp, &account.id, store, auth, DEADLINE)
+                .await
+                .context("SMTP 测试失败")
         },
     )?;
     Ok(VerifiedAccount { account, supplied })
-}
-
-pub async fn save(storage: &Storage, verified: VerifiedAccount) -> Result<AccountConfig> {
-    let VerifiedAccount { account, supplied } = verified;
-    let previous = if supplied.expose().is_empty() {
-        None
-    } else {
-        let id = account.id.clone();
-        Some(tokio::task::spawn_blocking(move || update_credentials(&id, &supplied)).await??)
-    };
-    if let Err(error) = storage.save_profile(&account, None, true).await {
-        if let Some(previous) = previous {
-            let id = account.id.clone();
-            tokio::task::spawn_blocking(move || restore_credentials(&id, previous)).await??;
-        }
-        return Err(error.into());
-    }
-    Ok(account)
-}
-
-fn update_credentials(id: &str, supplied: &Secret) -> Result<[Option<Secret>; 2]> {
-    let keyring = KeyringCredentialStore;
-    let previous = [
-        keyring.get(id, CredentialService::Imap)?,
-        keyring.get(id, CredentialService::Smtp)?,
-    ];
-    keyring.save(id, CredentialService::Imap, supplied)?;
-    if let Err(error) = keyring.save(id, CredentialService::Smtp, supplied) {
-        restore_credentials(id, previous)?;
-        return Err(error.into());
-    }
-    Ok(previous)
-}
-
-fn restore_credentials(id: &str, previous: [Option<Secret>; 2]) -> Result<()> {
-    let keyring = KeyringCredentialStore;
-    let [imap, smtp] = previous;
-    let restore = |service, value: Option<Secret>| match value {
-        Some(value) => keyring.save(id, service, &value),
-        None => keyring.delete(id, service),
-    };
-    let first = restore(CredentialService::Imap, imap);
-    let second = restore(CredentialService::Smtp, smtp);
-    first?;
-    second?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ export struct MailRegion { left: float, top: float, w: float, h: float, link: in
 export struct FolderRow { id: string, name: string, unread: string }
 export struct AttachmentRow { id: string, name: string, detail: string }
 export struct AccountForm {
+    needs-authorization: bool,
     email: string,
     provider-choice: int,
     preset-matched: bool,

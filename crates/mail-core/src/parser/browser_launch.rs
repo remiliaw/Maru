@@ -10,22 +10,18 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) fn open_preview(path: &Path) -> io::Result<()> {
-    let Err(error) = shell_open(path.as_os_str(), None) else {
+pub(super) fn open_preview(url: &str) -> io::Result<()> {
+    let Err(error) = shell_open(OsStr::new(url), None) else {
         return Ok(());
     };
-    // A removed browser can leave a broken .html association. A file URL
-    // encodes spaces and other characters before passing the path as an argument.
-    if let Ok(url) = url::Url::from_file_path(path) {
-        for browser in ["chrome.exe", "msedge.exe", "firefox.exe"] {
-            let command = open::with_command(url.as_str(), browser);
-            let program = Path::new(command.get_program());
-            if program.is_absolute()
-                && program.is_file()
-                && shell_open(program.as_os_str(), Some(OsStr::new(url.as_str()))).is_ok()
-            {
-                return Ok(());
-            }
+    for browser in ["chrome.exe", "msedge.exe", "firefox.exe"] {
+        let command = open::with_command(url, browser);
+        let program = Path::new(command.get_program());
+        if program.is_absolute()
+            && program.is_file()
+            && shell_open(program.as_os_str(), Some(OsStr::new(url))).is_ok()
+        {
+            return Ok(());
         }
     }
     Err(error)
@@ -45,7 +41,7 @@ fn shell_open(target: &OsStr, argument: Option<&OsStr>) -> io::Result<()> {
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpFile: target.as_ptr(),
         lpParameters: argument.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-        nShow: SW_SHOWNORMAL as i32,
+        nShow: SW_SHOWNORMAL,
         ..Default::default()
     };
     // The encoded strings live through the call. Pair COM initialization on

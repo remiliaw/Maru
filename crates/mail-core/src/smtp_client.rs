@@ -529,6 +529,54 @@ mod tests {
         runtime::Builder,
     };
 
+    #[cfg(feature = "mail-services")]
+    #[tokio::test]
+    async fn reauthorized_password_logs_in_to_mock_smtp() {
+        use base64::Engine as _;
+        let (auth, user, secret) = crate::oauth::tests::reauthorized(CredentialService::Smtp).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wire = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = BufReader::new(stream);
+            server.write_all(b"220 localhost ready\r\n").await.unwrap();
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("EHLO "));
+            server
+                .write_all(b"250-localhost\r\n250 AUTH PLAIN\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+            let sasl = line.trim_end().strip_prefix("AUTH PLAIN ").unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(sasl)
+                .unwrap();
+            assert!(decoded == format!("\0{user}\0{}", secret.expose()).as_bytes());
+            server.write_all(b"235 authenticated\r\n").await.unwrap();
+        };
+        let client = async {
+            let mut connection = AsyncSmtpConnection::connect_tokio1(
+                addr,
+                Some(Duration::from_secs(3)),
+                &ClientId::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            authenticate_session(
+                &mut connection,
+                &auth,
+                &Credentials::new(user.clone(), secret.expose().into()),
+            )
+            .await
+            .unwrap();
+        };
+        tokio::join!(client, wire);
+    }
+
     #[tokio::test]
     async fn xoauth2_uses_bearer_even_when_plain_is_advertised() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

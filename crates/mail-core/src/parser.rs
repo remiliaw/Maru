@@ -1,6 +1,8 @@
 //! MIME decoding and native/browser views of untrusted mail.
+mod browser;
 #[cfg(windows)]
 mod browser_launch;
+pub use browser::HtmlExports;
 mod css_urls;
 mod layout;
 mod media;
@@ -9,20 +11,16 @@ mod srcset;
 mod vector;
 pub use layout::{LayoutImage, LayoutMarkup, layout_markup};
 pub use media::{InlineImage, MailLink, mail_links, web_url};
-pub use remote::{RemotePicture, fetch_remote_pictures, fetch_remote_pictures_while};
-pub use vector::{Raster as SvgRaster, SvgRasterBudget};
-
-use std::{
-    collections::VecDeque,
-    io::{self, Write},
-    path::PathBuf,
+pub use remote::{
+    RemotePicture, SessionPictures, fetch_remote_pictures, fetch_remote_pictures_while,
 };
+pub use vector::{Raster as SvgRaster, SvgRasterBudget};
 
 use ammonia::{Builder, UrlRelative};
 use html5ever::{parse_document, serialize, tendril::TendrilSink};
 use mail_parser::{MessageParser, PartKind};
 use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
-use tempfile::NamedTempFile;
+use std::io;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -113,7 +111,7 @@ pub fn parse_mail(raw: &[u8]) -> Result<ParsedMail, ParseError> {
     let readable_text = if let Some(text) = &plain_text {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else if let Some(html) = &html {
-        readable_html(&sanitize(html, false)?)
+        readable_html(&sanitize(html)?)
     } else {
         String::new()
     };
@@ -228,7 +226,7 @@ fn invisible(node: &Handle) -> bool {
     })
 }
 
-fn sanitize(html: &str, allow_remote_images: bool) -> Result<String, ParseError> {
+fn sanitize(html: &str) -> Result<String, ParseError> {
     let tree = dom(html);
     let mut pending = vec![tree.document.clone()];
     while let Some(node) = pending.pop() {
@@ -276,7 +274,6 @@ fn sanitize(html: &str, allow_remote_images: bool) -> Result<String, ParseError>
                 "ul",
             ]
             .into_iter()
-            .chain(allow_remote_images.then_some("img"))
             .collect(),
         )
         .clean_content_tags(
@@ -287,19 +284,9 @@ fn sanitize(html: &str, allow_remote_images: bool) -> Result<String, ParseError>
             .into(),
         )
         .generic_attributes(Default::default())
-        .tag_attributes([("a", ["href"].into()), ("img", ["src", "alt"].into())].into())
+        .tag_attributes([("a", ["href"].into())].into())
         .url_schemes(["http", "https", "mailto"].into())
-        .url_relative(UrlRelative::Deny)
-        .attribute_filter(|element, attribute, value| {
-            if element == "img"
-                && attribute == "src"
-                && !ammonia::Url::parse(value)
-                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-            {
-                return None;
-            }
-            Some(value.into())
-        });
+        .url_relative(UrlRelative::Deny);
     Ok(builder.clean_from_reader(visible.as_slice())?.to_string())
 }
 
@@ -414,167 +401,6 @@ fn readable_html(html: &str) -> String {
     out.trim().into()
 }
 
-/// Own one for the application's lifetime. Dropping it removes the exported files.
-#[derive(Default)]
-pub struct HtmlExports {
-    files: VecDeque<NamedTempFile>,
-}
-
-impl HtmlExports {
-    /// Remote image loading is opt-in. Tiny and explicitly hidden images are
-    /// discarded even when loading ordinary remote images is enabled.
-    pub fn export_sanitized_html_to_temp(
-        &mut self,
-        mail: &ParsedMail,
-        allow_remote_images: bool,
-    ) -> Result<PathBuf, ParseError> {
-        let html = sanitize(
-            mail.html.as_deref().ok_or(ParseError::NoHtml)?,
-            allow_remote_images,
-        )?;
-        let mut file = tempfile::Builder::new()
-            .prefix("maru-mail-")
-            .suffix(".html")
-            .tempfile()?;
-        let images = if allow_remote_images {
-            " img-src https: http:;"
-        } else {
-            ""
-        };
-        write!(
-            file,
-            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';{images}\"><title>Maru Mail</title><style>body{{max-width:72ch;margin:2rem auto;padding:0 1rem;font:1rem/1.6 system-ui;overflow-wrap:anywhere}}img{{max-width:100%;height:auto}}blockquote{{border-inline-start:3px solid #888;margin-inline:0;padding-inline:1rem}}pre{{white-space:pre-wrap}}</style></head><body>{html}</body></html>"
-        )?;
-        file.flush()?;
-        Ok(self.retain(file))
-    }
-
-    fn retain(&mut self, file: NamedTempFile) -> PathBuf {
-        let path = file.path().to_owned();
-        const RETAINED_EXPORTS: usize = 12;
-        if self.files.len() == RETAINED_EXPORTS {
-            self.files.pop_front();
-        }
-        self.files.push_back(file);
-        path
-    }
-
-    pub fn export_inline_image_to_temp(
-        &mut self,
-        thumbnail: &InlineImage,
-    ) -> Result<PathBuf, ParseError> {
-        use image::ImageEncoder as _;
-        if !thumbnail.is_valid() {
-            return Err(ParseError::InvalidMessage);
-        }
-        let mut file = tempfile::Builder::new()
-            .prefix("maru-inline-")
-            .suffix(".png")
-            .tempfile()?;
-        image::codecs::png::PngEncoder::new(&mut file)
-            .write_image(
-                &thumbnail.rgba,
-                thumbnail.width,
-                thumbnail.height,
-                image::ExtendedColorType::Rgba8,
-            )
-            .map_err(io::Error::other)?;
-        file.flush()?;
-        Ok(self.retain(file))
-    }
-
-    pub fn open_image(&mut self, thumbnail: &InlineImage) -> Result<(), ParseError> {
-        open::that_detached(self.export_inline_image_to_temp(thumbnail)?)?;
-        Ok(())
-    }
-
-    pub fn open_in_browser(
-        &mut self,
-        mail: &ParsedMail,
-        allow_remote_images: bool,
-    ) -> Result<(), ParseError> {
-        open::that(self.export_sanitized_html_to_temp(mail, allow_remote_images)?)?;
-        Ok(())
-    }
-
-    pub fn open_browser_preview(&mut self, mail: &ParsedMail) -> Result<(), ParseError> {
-        let path = self.export_browser_preview(mail)?;
-        #[cfg(windows)]
-        let result = browser_launch::open_preview(&path);
-        #[cfg(not(windows))]
-        let result = open::that_detached(&path);
-        result.map_err(ParseError::Browser)
-    }
-
-    fn export_browser_preview(&mut self, mail: &ParsedMail) -> Result<PathBuf, ParseError> {
-        use base64::prelude::{BASE64_STANDARD, Engine as _};
-
-        let original = mail.html.as_deref().ok_or(ParseError::NoHtml)?;
-        let offline = BASE64_STANDARD.encode(sanitize(original, false)?);
-        let with_images = BASE64_STANDARD.encode(sanitize(original, true)?);
-        let original = BASE64_STANDARD.encode(original);
-        let mut file = tempfile::Builder::new()
-            .prefix("maru-mail-")
-            .suffix(".html")
-            .tempfile()?;
-        // The Base64 alphabet cannot close the inert script element or add HTML.
-        write!(
-            file,
-            "{}<script type=\"text/plain\" id=\"mail-payload\">{offline}\n{with_images}\n{original}</script>\n</body></html>",
-            include_str!("parser/browser_preview.html"),
-        )?;
-        file.flush()?;
-        Ok(self.retain(file))
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn browser_preview_inerts_original_until_opt_in() {
-    use base64::prelude::{BASE64_STANDARD, Engine as _};
-
-    let mail = parse_mail(
-        b"Subject: fixture\r\nContent-Type: text/html\r\n\r\n<p onclick='alert(1)'>fixture</p><script>parent.postMessage('fixture', '*')</script><img src='https://example.test/image.png'>",
-    )
-    .unwrap();
-    let mut exports = HtmlExports::default();
-    let path = exports.export_browser_preview(&mail).unwrap();
-    let page = std::fs::read_to_string(&path).unwrap();
-    assert!(!page.contains("parent.postMessage"));
-    assert!(!page.contains("https://example.test/image.png"));
-    let (_, data) = page.split_once("id=\"mail-payload\">").unwrap();
-    let (data, _) = data.split_once("</script>").unwrap();
-    let payloads: Vec<_> = data
-        .lines()
-        .map(|line| String::from_utf8(BASE64_STANDARD.decode(line).unwrap()).unwrap())
-        .collect();
-    assert_eq!(payloads.len(), 3);
-    assert!(payloads[0].contains("<p>fixture</p>"));
-    assert!(!payloads[0].contains("<img"));
-    assert!(payloads[1].contains("https://example.test/image.png"));
-    assert!(!payloads[1].contains("onclick"));
-    assert!(!payloads[1].contains("<script"));
-    assert_eq!(Some(payloads[2].as_str()), mail.html.as_deref());
-    drop(exports);
-    assert!(!path.exists());
-}
-
-#[cfg(test)]
-#[test]
-fn repeated_html_exports_bound_live_files() {
-    let mail =
-        parse_mail(b"Subject: fixture\r\nContent-Type: text/html\r\n\r\n<p>fixture</p>").unwrap();
-    let mut exports = HtmlExports::default();
-    let first = exports.export_sanitized_html_to_temp(&mail, false).unwrap();
-    let paths: Vec<_> = (0..30)
-        .map(|_| exports.export_sanitized_html_to_temp(&mail, false).unwrap())
-        .collect();
-    assert!(!first.exists());
-    assert_eq!(paths.iter().filter(|path| path.exists()).count(), 12);
-    drop(exports);
-    assert!(paths.iter().all(|path| !path.exists()));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_html_and_reclaims_exported_files() {
+    fn filters_html_and_blocks_active_content() {
         let mail = parse_mail(HTML).unwrap();
         assert!(mail.plain_text.is_none() && mail.has_rich_html);
         for expected in [
@@ -635,34 +461,21 @@ mod tests {
             assert!(mail.readable_text.contains(expected), "missing {expected}");
         }
         assert!(!mail.readable_text.contains("marker"));
-        let mut exports = HtmlExports::default();
-        let offline = exports.export_sanitized_html_to_temp(&mail, false).unwrap();
-        let online = exports.export_sanitized_html_to_temp(&mail, true).unwrap();
-        for path in [&offline, &online] {
-            let contents = std::fs::read_to_string(path).unwrap();
-            for unwanted in [
-                "tracking.invalid",
-                "marker",
-                "javascript:",
-                "file://",
-                "<script",
-                "<form",
-                "srcset",
-                "onerror",
-                "<iframe",
-                "http-equiv=\"refresh\"",
-            ] {
-                assert!(!contents.contains(unwanted), "unexpected {unwanted}");
-            }
-            assert!(contents.contains("default-src 'none'"));
+        let offline = browser::Preview::mail(&mail).unwrap().render(&[]).unwrap();
+        for unwanted in [
+            "tracking.invalid",
+            "marker",
+            "javascript:",
+            "file://",
+            "<script",
+            "<form",
+            "onerror",
+            "<iframe",
+            "http-equiv=\"refresh\"",
+            "https://example.com/photo",
+        ] {
+            assert!(!offline.contains(unwanted), "unexpected {unwanted}");
         }
-        assert!(!std::fs::read_to_string(&offline).unwrap().contains("<img"));
-        assert!(
-            std::fs::read_to_string(&online)
-                .unwrap()
-                .contains("<img src=\"https://example.com/photo\"")
-        );
-        drop(exports);
-        assert!(!offline.exists() && !online.exists());
+        assert!(offline.contains("Overview &amp; notes"));
     }
 }

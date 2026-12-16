@@ -11,11 +11,12 @@ use anyhow::{Context, Result, ensure};
 use chrono::DateTime;
 use mail_core::{
     AccountConfig, BackendEvent, Folder, OAuthPhase, OAuthProvider, ServiceError, SyncStatus,
-    credentials::{AuthMethod, KeyringCredentialStore, Secret},
+    credentials::{AuthMethod, CredentialStore, Secret},
     imap_client::{FolderKind, ImapClient},
+    oauth::Grant,
     parser::{
         HtmlExports, InlineImage, MailLink, ParsedAttachment, ParsedMail, RemotePicture,
-        prepare_reader,
+        SessionPictures, prepare_reader,
     },
     smtp_client::{
         MailOptions, OutgoingAttachment, PlainTextMail, attachment_total,
@@ -111,7 +112,7 @@ enum Completion {
     Batch(BatchResult),
     Image(Result<()>),
     Link(Result<()>),
-    Authorized(Box<(AccountConfig, OAuthProvider, Result<()>)>),
+    Authorized(Box<(AccountConfig, OAuthProvider, Result<Grant>)>),
     Verified(Box<Result<account::VerifiedAccount>>),
     Synced {
         folder: String,
@@ -135,7 +136,7 @@ enum Completion {
     },
     RemoteImages {
         session: Weak<()>,
-        pictures: Vec<RemotePicture>,
+        pictures: Arc<Vec<RemotePicture>>,
     },
     Picked(Result<Vec<OutgoingAttachment>>),
     Downloaded(Result<Option<PathBuf>>),
@@ -286,6 +287,7 @@ struct Backend {
     approved_link: Option<String>,
     // Only the backend owns the session. Old work cannot keep a reading alive.
     reading_session: Arc<()>,
+    picture_cache: Arc<SessionPictures>,
     remote_loading: bool,
     page: Vec<InboxItem>,
     selection_owner: Option<(String, String)>,
@@ -348,6 +350,10 @@ pub(super) async fn run_with_storage(
     let poll = PollSchedule::from_environment();
     let accounts = mail_core::scheduler::AccountScheduler::new(db.clone(), poll.interval())
         .with_oauth_env_file(oauth_env_file);
+    #[cfg(test)]
+    let accounts = accounts.with_credentials(Arc::new(
+        mail_core::credentials::MemoryCredentialStore::default(),
+    ));
     let mut account_events = accounts.subscribe();
     let mut backend = Backend {
         reader_suspended: false,
@@ -374,6 +380,7 @@ pub(super) async fn run_with_storage(
         history_offset: 0,
         approved_link: None,
         reading_session: Arc::new(()),
+        picture_cache: Arc::default(),
         remote_loading: false,
         page: Vec::new(),
         selection_owner: None,
@@ -752,14 +759,16 @@ impl Backend {
                         window.set_browser_error(Default::default());
                     });
                     let exports = self.exports.clone();
+                    let cache = self.picture_cache.clone();
+                    let session = Arc::downgrade(&self.reading_session);
                     self.tasks.spawn(async move {
                         let result = async {
                             let mail = engine.open_message(id).await.context("无法读取邮件正文")?;
                             tokio::task::spawn_blocking(move || -> Result<()> {
                                 let mut exports = exports
                                     .lock()
-                                    .map_err(|_| anyhow::anyhow!("无法访问临时 HTML 文件"))?;
-                                exports.open_browser_preview(&mail)?;
+                                    .map_err(|_| anyhow::anyhow!("无法启动邮件预览"))?;
+                                exports.open_browser_preview(&mail, session, cache)?;
                                 Ok(())
                             })
                             .await?
@@ -772,10 +781,17 @@ impl Backend {
             BackendCommand::Browser(_) => {}
             BackendCommand::Verify(form, secret) => {
                 self.verified = None;
+                if secret.expose().is_empty() && self.settings_account.is_none() {
+                    self.account_notice(false, "请输入应用密码或授权码");
+                    return;
+                }
+                let saved = self.accounts.credentials();
                 match self.parse_password_settings(&form) {
                     Ok(config) => {
                         self.tasks.spawn(async move {
-                            Completion::Verified(Box::new(account::verify(config, secret).await))
+                            Completion::Verified(Box::new(
+                                account::verify(config, secret, saved).await,
+                            ))
                         });
                     }
                     Err(error) => self.account_notice(false, format!("{error:#}")),
@@ -1118,6 +1134,7 @@ impl Backend {
         self.history_offset = 0;
         self.approved_link = None;
         self.reading_session = Arc::new(());
+        self.picture_cache = Arc::default();
         self.remote_loading = false;
         post(&self.ui, |window| {
             window.set_reading(Reading::default());
@@ -1358,38 +1375,33 @@ impl Backend {
 
     fn parse_password_settings(&self, form: &AccountForm) -> Result<AccountConfig> {
         let mut config = account::parse(form)?;
-        if let Some(id) = &self.settings_account {
-            config.id.clone_from(id);
-        }
+        self.identify_settings(&mut config)?;
         Ok(config)
     }
 
     async fn save_account(&mut self, form: AccountForm, supplied: &Secret) -> Result<()> {
         ensure!(
-            !self.sending && !self.mutating && !self.file_busy,
+            !self.sending && self.login.is_none() && !self.mutating && !self.file_busy,
             "请等待当前操作完成"
         );
-        let parsed = self.parse_password_settings(&form)?;
-        ensure!(
-            !self
-                .profiles
-                .iter()
-                .any(|(config, provider)| config.id == parsed.id && provider.is_some()),
-            "此账号使用 OAuth2，请在浏览器中重新授权"
-        );
-        let verified = self
-            .verified
-            .take()
-            .filter(|tested| {
-                tested.account == parsed && tested.supplied.expose() == supplied.expose()
-            })
-            .context("请先测试当前账号设置")?;
-        self.flush_draft().await?;
-        let config = account::save(&self.db, verified).await?;
-        self.aggregate = false;
-        self.refresh_profiles().await?;
-        self.reset_view_tasks().await;
-        self.activate(config).await?;
+        if form.oauth_mode != 0 {
+            let (mut config, provider) = account::parse_oauth(&form)?;
+            ensure!(self.settings_account.is_some(), "请先完成浏览器授权");
+            self.identify_settings(&mut config)?;
+            self.commit_settings(config, Some(provider), None).await?;
+        } else {
+            let parsed = self.parse_password_settings(&form)?;
+            let verified = self
+                .verified
+                .take()
+                .filter(|tested| {
+                    tested.account == parsed && tested.supplied.expose() == supplied.expose()
+                })
+                .context("请先测试当前账号设置")?;
+            let grant = (!supplied.expose().is_empty())
+                .then(|| Grant::password(&parsed, &verified.supplied));
+            self.commit_settings(parsed, None, grant).await?;
+        }
         post(&self.ui, |window| {
             window.set_account_busy(false);
             window.set_account_valid(false);
@@ -1702,22 +1714,30 @@ impl Backend {
             window.set_keep_in_tray(keep_in_tray)
         });
         self.refresh_profiles().await?;
-        if let Some(value) = self.db.desktop_value(DesktopKey::ActiveAccount).await? {
-            self.activate(serde_json::from_str(&value)?).await?;
+        // The desktop copy selects an ID only. Use one profile for both protocols.
+        let selected = self
+            .db
+            .desktop_value(DesktopKey::ActiveAccount)
+            .await?
+            .and_then(|raw| serde_json::from_str::<AccountConfig>(&raw).ok())
+            .map(|c| c.id);
+        if let Some((config, _)) = self
+            .profiles
+            .iter()
+            .find(|(c, _)| Some(&c.id) == selected.as_ref())
+            .or(self.profiles.first())
+            .cloned()
+        {
+            self.activate(config).await?;
         } else {
-            self.accounts.restore().await?;
-            if let Some((config, _)) = self.profiles.first().cloned() {
-                self.activate(config).await?;
-            } else {
-                self.status("添加账号以开始同步");
-            }
+            self.status("添加账号以开始同步");
         }
         Ok(())
     }
 
     async fn activate(&mut self, config: AccountConfig) -> Result<()> {
         let auth = self.accounts.desktop_foreground(&config).await?;
-        let imap = account::client(&config, auth.clone())?;
+        let imap = account::client(&config, self.accounts.credentials(), auth.clone())?;
         self.poll = PollSchedule::from_environment();
         let trash = self.db.desktop_value(DesktopKey::Trash(&config.id)).await?;
         let folder = folder_id(&config.id, "INBOX");

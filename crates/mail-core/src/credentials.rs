@@ -13,6 +13,8 @@ pub enum CredentialService {
 pub enum AuthMethod {
     /// A password or provider-issued application password.
     Password,
+    #[cfg(feature = "mail-services")]
+    BoundPassword(std::sync::Arc<crate::oauth::Binding>),
     /// An access token supplied and refreshed by the caller.
     Xoauth2,
     #[cfg(feature = "mail-services")]
@@ -159,6 +161,9 @@ mod platform {
             service: CredentialService,
             secret: &Secret,
         ) -> Result<(), CredentialError> {
+            if service != CredentialService::OAuth {
+                return Err(CredentialError::Invalid);
+            }
             entry(account_id, service)?
                 .set_password(secret.expose())
                 .map_err(map_error)
@@ -169,6 +174,10 @@ mod platform {
             account_id: &str,
             service: CredentialService,
         ) -> Result<Option<Secret>, CredentialError> {
+            // Raw IMAP/SMTP entries predate server binding. Only delete them.
+            if service != CredentialService::OAuth {
+                return Ok(None);
+            }
             match entry(account_id, service)?.get_password() {
                 Ok(value) => Ok(Some(Secret::new(value))),
                 Err(keyring::Error::NoEntry) => Ok(None),
@@ -217,6 +226,10 @@ impl AuthMethod {
     }
 
     pub(crate) fn is_password(&self) -> bool {
+        #[cfg(feature = "mail-services")]
+        if matches!(self, Self::BoundPassword(_)) {
+            return true;
+        }
         matches!(self, Self::Password)
     }
 
@@ -227,6 +240,13 @@ impl AuthMethod {
         _server: &crate::ServerConfig,
         store: std::sync::Arc<dyn CredentialStore>,
     ) -> Result<Secret, crate::ServiceError> {
+        #[cfg(feature = "mail-services")]
+        if let Self::BoundPassword(binding) = self {
+            if !binding.accepts(account, service, _server) {
+                return Err(crate::ServiceError::InvalidServer);
+            }
+            return binding.password(store).await;
+        }
         #[cfg(feature = "mail-services")]
         if let Self::ManagedOAuth(oauth) = self {
             return oauth.protocol_token(account, service, _server).await;

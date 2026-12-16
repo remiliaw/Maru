@@ -40,10 +40,12 @@ impl Backend {
             return;
         }
         let Some(opened) = &self.opened else { return };
-        let urls = opened.remote_urls.clone();
+        let mut urls = opened.remote_urls.clone();
         if urls.is_empty() {
             return;
         }
+        urls.extend(opened.remote_pixels.iter().map(|p| p.url.clone()));
+        let cache = self.picture_cache.clone();
         self.remote_loading = true;
         let session = Arc::downgrade(&self.reading_session);
         post(&self.ui, |window| {
@@ -53,9 +55,7 @@ impl Backend {
         self.tasks.spawn(async move {
             let current = session.clone();
             let pictures = tokio::task::spawn_blocking(move || {
-                mail_core::parser::fetch_remote_pictures_while(&urls, || {
-                    current.strong_count() != 0
-                })
+                cache.load(&urls, || current.strong_count() != 0)
             })
             .await
             .unwrap_or_default();
@@ -63,24 +63,21 @@ impl Backend {
         });
     }
 
-    pub(super) fn finish_remote_images(&mut self, pictures: Vec<RemotePicture>) {
+    pub(super) fn finish_remote_images(&mut self, pictures: Arc<Vec<RemotePicture>>) {
         self.remote_loading = false;
         let Some(opened) = &mut self.opened else {
             post(&self.ui, |window| window.set_remote_images_loading(false));
             return;
         };
+        let before = opened.remote_urls.len();
         opened
             .remote_urls
             .retain(|url| !pictures.iter().any(|picture| &picture.url == url));
         let remaining = opened.remote_urls.len() as i32;
-        let failed = pictures.is_empty();
+        let failed = opened.remote_urls.len() == before;
         if !failed {
-            // Release the previous watch request before mutating shared pixels.
             self.layout_worker.cancel();
-            let cached = Arc::make_mut(&mut opened.remote_pixels);
-            cached.retain(|old| !pictures.iter().any(|new| new.url == old.url));
-            cached.extend(pictures);
-            cached.truncate(6);
+            opened.remote_pixels = pictures;
         }
         post(&self.ui, move |window| {
             let notice = if failed {
@@ -214,12 +211,13 @@ impl Backend {
             return;
         };
         let exports = self.exports.clone();
+        let session = Arc::downgrade(&self.reading_session);
         self.tasks.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 exports
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("无法访问临时图片文件"))?
-                    .open_image(&image)?;
+                    .map_err(|_| anyhow::anyhow!("无法启动图片预览"))?
+                    .open_image(&image, session)?;
                 Ok::<_, anyhow::Error>(())
             })
             .await;

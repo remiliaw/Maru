@@ -62,7 +62,7 @@ fn manifest(store: &dyn CredentialStore, account: &str) -> Result<Option<Manifes
 pub(super) fn load(
     store: &dyn CredentialStore,
     account: &str,
-) -> Result<Option<Tokens>, OAuthError> {
+) -> Result<Option<Grant>, OAuthError> {
     let Some(entry) = manifest(store, account)? else {
         return Ok(None);
     };
@@ -79,15 +79,61 @@ pub(super) fn load(
         .decode(encoded)
         .map_err(|_| CredentialError::Invalid)?;
     Ok(Some(
-        serde_json::from_slice(&bytes).map_err(|_| CredentialError::Invalid)?,
+        serde_json::from_slice(&bytes).map_err(|_| OAuthError::Reauthorize)?,
     ))
 }
 
 pub(super) fn save(
     store: &dyn CredentialStore,
     account: &str,
-    value: &Tokens,
+    value: &Grant,
 ) -> Result<(), OAuthError> {
+    let change = replace(store, account, value)?;
+    change.finish(store, account, true)
+}
+
+// Keep the previous bank intact until SQLite commits.
+pub(super) struct Change {
+    old: Option<Manifest>,
+    new: Manifest,
+}
+
+impl Change {
+    pub(super) fn finish(
+        self,
+        store: &dyn CredentialStore,
+        account: &str,
+        commit: bool,
+    ) -> Result<(), OAuthError> {
+        let obsolete = if commit {
+            self.old
+        } else {
+            match self.old {
+                Some(old) => publish(store, account, &old)?,
+                None => store.delete(&key(account, "index"), OAuth)?,
+            }
+            Some(self.new)
+        };
+        if let Some(entry) = obsolete {
+            for n in 0..entry.count {
+                store.delete(&key(account, &part(entry.bank, n)), OAuth)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn publish(store: &dyn CredentialStore, account: &str, entry: &Manifest) -> Result<(), OAuthError> {
+    let index = serde_json::to_string(entry).map_err(|_| CredentialError::Invalid)?;
+    store.save(&key(account, "index"), OAuth, &Secret::new(index))?;
+    Ok(())
+}
+
+pub(super) fn replace(
+    store: &dyn CredentialStore,
+    account: &str,
+    value: &Grant,
+) -> Result<Change, OAuthError> {
     let old = manifest(store, account)?;
     let bank = old.as_ref().is_none_or(|m| !m.bank);
     let encoded = BASE64_URL_SAFE_NO_PAD
@@ -104,15 +150,9 @@ pub(super) fn save(
             &Secret::new(chunk.into()),
         )?;
     }
-    let index =
-        serde_json::to_string(&Manifest { bank, count }).map_err(|_| CredentialError::Invalid)?;
-    store.save(&key(account, "index"), OAuth, &Secret::new(index))?;
-    if let Some(old) = old {
-        for n in 0..old.count {
-            store.delete(&key(account, &part(old.bank, n)), OAuth)?;
-        }
-    }
-    Ok(())
+    let new = Manifest { bank, count };
+    publish(store, account, &new)?;
+    Ok(Change { old, new })
 }
 
 pub(super) fn clear(store: &dyn CredentialStore, account: &str) -> Result<(), OAuthError> {

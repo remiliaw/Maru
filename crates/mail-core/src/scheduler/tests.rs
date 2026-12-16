@@ -139,6 +139,6 @@ async fn account_commands_restore_selection_and_remove_only_one_profile() {
     assert_eq!(db.profiles().await.unwrap().len(), 1);
     assert!(matches!(
         second.authentication("a"),
-        Ok(AuthMethod::Password)
+        Ok(AuthMethod::BoundPassword(_))
     ));
 }

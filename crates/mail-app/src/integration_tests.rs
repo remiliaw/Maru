@@ -164,6 +164,9 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
     wait_for(&events, "initial account", || {
         window.get_messages().row_count() == 1 && window.get_account_rows().row_count() == 2
     });
+    for row in window.get_account_rows().iter() {
+        assert_eq!(row.state, "需要重新授权");
+    }
     assert_eq!(window.get_selected_account(), a.as_str());
     window.invoke_account_view("".into());
     wait_for(&events, "unified inbox", || {

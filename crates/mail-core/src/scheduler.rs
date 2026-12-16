@@ -6,7 +6,7 @@ use crate::{
     AccountConfig, BackendCommand, BackendEvent, Folder, OAuthProvider, ServiceError, SyncStatus,
     credentials::{AuthMethod, CredentialService, CredentialStore, KeyringCredentialStore},
     imap_client::ImapClient,
-    oauth::{OAuthAccount, OAuthConfig, OAuthError},
+    oauth::{Binding, Grant, OAuthAccount, OAuthConfig, OAuthError},
     storage::{Storage, StorageError},
     sync::{SyncEngine, SyncError},
 };
@@ -84,6 +84,15 @@ impl AccountScheduler {
         }
     }
 
+    pub fn credentials(&self) -> Arc<dyn CredentialStore> {
+        self.credentials.clone()
+    }
+
+    pub fn with_credentials(mut self, store: Arc<dyn CredentialStore>) -> Self {
+        self.credentials = store;
+        self
+    }
+
     pub fn with_oauth_env_file(mut self, path: Option<PathBuf>) -> Self {
         self.oauth_env_file = path;
         self
@@ -119,13 +128,35 @@ impl AccountScheduler {
                 OAuthConfig::from_env_file(provider, path)
             })
         })?;
-        OAuthAccount::new(
-            config.id.clone(),
-            config.email.clone(),
-            oauth,
-            self.events.clone(),
+        OAuthAccount::new(config, self.credentials.clone(), oauth, self.events.clone())
+            .map(Arc::new)
+    }
+
+    pub async fn trusted(
+        &self,
+        profile: &AccountConfig,
+        provider: Option<OAuthProvider>,
+    ) -> Result<bool, OAuthError> {
+        Binding::new(profile, provider)
+            .trusted(self.credentials.clone())
+            .await
+    }
+
+    pub async fn save_authorized(
+        &self,
+        config: &AccountConfig,
+        provider: Option<OAuthProvider>,
+        grant: Option<Grant>,
+    ) -> Result<(), SchedulerError> {
+        Grant::persist(
+            &self.db,
+            self.credentials.clone(),
+            config,
+            provider,
+            grant,
+            true,
         )
-        .map(Arc::new)
+        .await
     }
 
     pub async fn restore(&mut self) -> Result<(), SchedulerError> {
@@ -144,17 +175,29 @@ impl AccountScheduler {
 
     async fn restore_workers(
         &mut self,
-        foreground: Option<&str>,
+        foreground: Option<&AccountConfig>,
     ) -> Result<Option<OAuthProvider>, SchedulerError> {
         let mut current = None;
         for (config, provider) in self.db.profiles().await? {
             let id = config.id.clone();
-            if Some(id.as_str()) == foreground {
-                current = provider;
+            if let Some(expected) = foreground
+                && expected.id == id
+            {
+                if expected != &config {
+                    return Err(StorageError::Profile.into());
+                }
+                current = Some(provider);
                 continue;
             }
-            if self.accounts.contains_key(&id) {
+            if self
+                .accounts
+                .get(&id)
+                .is_some_and(|a| a.config == config && a.provider == provider)
+            {
                 continue;
+            }
+            if let Some(old) = self.accounts.remove(&id) {
+                old.imap.retire();
             }
             match self.worker(config, provider) {
                 Ok(entry) => {
@@ -169,7 +212,10 @@ impl AccountScheduler {
                 }
             }
         }
-        Ok(current)
+        if foreground.is_some() && current.is_none() {
+            return Err(SchedulerError::Missing);
+        }
+        Ok(current.flatten())
     }
 
     fn auth(&self, config: &AccountConfig, provider: Option<OAuthProvider>) -> AuthMethod {
@@ -177,7 +223,7 @@ impl AccountScheduler {
             Some(provider) => self
                 .oauth_account(config, provider)
                 .map_or(AuthMethod::UnconfiguredOAuth, AuthMethod::ManagedOAuth),
-            None => AuthMethod::Password,
+            None => AuthMethod::BoundPassword(Arc::new(Binding::new(config, None))),
         }
     }
 
@@ -188,7 +234,7 @@ impl AccountScheduler {
         config: &AccountConfig,
     ) -> Result<AuthMethod, SchedulerError> {
         self.accounts.remove(&config.id);
-        let provider = self.restore_workers(Some(&config.id)).await?;
+        let provider = self.restore_workers(Some(config)).await?;
         Ok(self.auth(config, provider))
     }
 
@@ -286,18 +332,23 @@ impl AccountScheduler {
                 {
                     return Err(SchedulerError::Missing);
                 }
-                let entry = self.accounts.remove(&account_id);
+                let mut entry = self.accounts.remove(&account_id);
+                if let Some((cancel, task)) = entry.as_mut().and_then(|e| e.login.take()) {
+                    let _ = cancel.send(());
+                    task.await.map_err(|_| ServiceError::WorkerUnavailable)?;
+                }
                 if let Some(entry) = &entry {
                     entry.worker.abort();
+                    entry.imap.retire();
                     if let AuthMethod::ManagedOAuth(oauth) = &entry.auth {
                         oauth.forget().await?;
                     }
                 }
-                if entry
+                if !entry
                     .as_ref()
-                    .is_none_or(|entry| matches!(entry.auth, AuthMethod::UnconfiguredOAuth))
+                    .is_some_and(|entry| matches!(entry.auth, AuthMethod::ManagedOAuth(_)))
                 {
-                    OAuthAccount::clear_saved(account_id.clone()).await?;
+                    OAuthAccount::clear_saved(account_id.clone(), self.credentials.clone()).await?;
                 }
                 let id = account_id.clone();
                 let store = self.credentials.clone();
@@ -337,18 +388,26 @@ impl AccountScheduler {
                     return Ok(None);
                 }
                 let oauth = oauth.clone();
+                let db = self.db.clone();
+                let config = entry.config.clone();
+                let provider = entry.provider;
+                let store = self.credentials.clone();
                 let wake = entry.wake.clone();
                 let events = self.events.clone();
                 let (cancel, rx) = oneshot::channel();
                 entry.login = Some((
                     cancel,
                     tokio::spawn(async move {
-                        match oauth
-                            .authorize_until(async {
-                                let _ = rx.await;
-                            })
-                            .await
-                        {
+                        let result = async {
+                            let grant = oauth
+                                .authorize_until(async {
+                                    let _ = rx.await;
+                                })
+                                .await?;
+                            Grant::persist(&db, store, &config, provider, Some(grant), false).await
+                        }
+                        .await;
+                        match result {
                             Ok(()) => {
                                 let _ = wake.try_send(());
                             }
@@ -390,7 +449,7 @@ impl AccountScheduler {
     async fn select(&mut self, id: String) -> Result<(), SchedulerError> {
         let entry = self.accounts.get(&id).ok_or(SchedulerError::Missing)?;
         self.db
-            .save_profile(&entry.config, entry.provider, true)
+            .select_profile(&entry.config, entry.provider)
             .await?;
         self.selected = Some(id.clone());
         let _ = self

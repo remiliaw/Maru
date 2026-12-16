@@ -1,6 +1,8 @@
 use std::{
     collections::HashSet,
+    io::Read,
     net::IpAddr,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use ureq::{
@@ -17,6 +19,36 @@ use url::Url;
 use super::{media, web_url};
 
 pub(super) const MAX_REMOTE_IMAGES: usize = 6;
+
+const BATCH_BYTES: usize = 6 * 1024 * 1024;
+
+fn public_name(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    name.contains('.')
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && ![
+            "local",
+            "localhost",
+            "internal",
+            "home.arpa",
+            "lan",
+            "localdomain",
+            "home",
+            "corp",
+            "onion",
+        ]
+        .iter()
+        .any(|suffix| name == *suffix || name.ends_with(&format!(".{suffix}")))
+}
 
 #[derive(Debug, Clone)]
 pub struct RemotePicture {
@@ -39,6 +71,11 @@ pub(super) fn image_url(value: &str) -> Option<Url> {
     }
     if let Some(url::Host::Ipv6(ip)) = url.host()
         && !public_ip(ip.into())
+    {
+        return None;
+    }
+    if let Some(url::Host::Domain(name)) = url.host()
+        && !public_name(name)
     {
         return None;
     }
@@ -82,11 +119,7 @@ fn allowed_resolution(uri: &Uri, ip: IpAddr) -> bool {
         && uri.scheme_str() == Some("https")
         && uri.host().is_some_and(|host| {
             let host = host.trim_end_matches('.');
-            host.contains('.')
-                && host.parse::<IpAddr>().is_err()
-                && ![".local", ".localhost", ".internal", ".home.arpa", ".lan"]
-                    .iter()
-                    .any(|suffix| host.to_ascii_lowercase().ends_with(suffix))
+            public_name(host) && host.parse::<IpAddr>().is_err()
         })
 }
 
@@ -126,6 +159,90 @@ pub fn fetch_remote_pictures_while(
     urls: &[String],
     active: impl Fn() -> bool,
 ) -> Vec<RemotePicture> {
+    let mut remaining = BATCH_BYTES;
+    fetch_batch(urls, active, &mut remaining)
+}
+
+/// The two readers share bounded pixels and the remaining byte allowance,
+/// never permission. Call only on a blocking worker after a fresh grant.
+#[derive(Default)]
+pub struct SessionPictures(Mutex<Cache>);
+
+struct Cache {
+    remaining: usize,
+    requested: HashSet<String>,
+    pictures: Arc<Vec<RemotePicture>>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            remaining: BATCH_BYTES,
+            requested: HashSet::new(),
+            pictures: Arc::default(),
+        }
+    }
+}
+
+impl SessionPictures {
+    pub fn load(&self, urls: &[String], active: impl Fn() -> bool) -> Arc<Vec<RemotePicture>> {
+        self.load_with(urls, &active, |missing, budget| {
+            fetch_batch(missing, &active, budget)
+        })
+    }
+
+    fn load_with(
+        &self,
+        urls: &[String],
+        active: &impl Fn() -> bool,
+        fetch: impl FnOnce(&[String], &mut usize) -> Vec<RemotePicture>,
+    ) -> Arc<Vec<RemotePicture>> {
+        // Serialize simultaneous grants from the native reader and the browser.
+        // No async task or UI callback ever waits on this lock.
+        let Ok(mut cache) = self.0.lock() else {
+            return Arc::default();
+        };
+        if !active() {
+            return Arc::default();
+        }
+        let mut missing = Vec::new();
+        for url in urls.iter().take(MAX_REMOTE_IMAGES) {
+            if cache.pictures.iter().any(|p| &p.url == url)
+                || (cache.requested.len() >= MAX_REMOTE_IMAGES && !cache.requested.contains(url))
+            {
+                continue;
+            }
+            cache.requested.insert(url.clone());
+            missing.push(url.clone());
+        }
+        if !missing.is_empty() && cache.remaining > 0 {
+            let new = fetch(&missing, &mut cache.remaining);
+            if !new.is_empty() {
+                Arc::make_mut(&mut cache.pictures).extend(new);
+            }
+        }
+        if !active() {
+            return Arc::default();
+        }
+        if cache.pictures.iter().all(|p| urls.contains(&p.url)) {
+            return cache.pictures.clone();
+        }
+        Arc::new(
+            cache
+                .pictures
+                .iter()
+                .filter(|p| urls.contains(&p.url))
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+fn fetch_batch(
+    urls: &[String],
+    active: impl Fn() -> bool,
+    budget: &mut usize,
+) -> Vec<RemotePicture> {
     if !active() {
         return Vec::new();
     }
@@ -134,7 +251,8 @@ pub fn fetch_remote_pictures_while(
         .proxy(None)
         .max_redirects(0)
         .max_redirects_will_error(false)
-        .timeout_global(Some(Duration::from_secs(4)))
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_per_read(Some(Duration::from_secs(3)))
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::NativeTls)
@@ -150,7 +268,8 @@ pub fn fetch_remote_pictures_while(
         .take(MAX_REMOTE_IMAGES)
         .take_while(|_| active())
         .filter_map(|url| {
-            let (image, original_size) = fetch_one(&agent, image_url(url)?, until, &active)?;
+            let (image, original_size) =
+                fetch_one(&agent, image_url(url)?, until, &active, budget)?;
             Some(RemotePicture {
                 url: url.clone(),
                 width: image.width(),
@@ -167,31 +286,36 @@ fn fetch_one(
     mut url: Url,
     until: Instant,
     active: &impl Fn() -> bool,
+    budget: &mut usize,
 ) -> Option<(image::RgbaImage, (u32, u32))> {
     for _ in 0..=3 {
-        if !active() || Instant::now() >= until {
+        if !active() || *budget == 0 || Instant::now() >= until {
             return None;
         }
         let mut response = agent
             .get(url.as_str())
+            .config()
+            .timeout_global(Some(
+                until
+                    .checked_duration_since(Instant::now())?
+                    .min(Duration::from_secs(4)),
+            ))
+            .build()
             .header("Accept", "image/png,image/jpeg,image/gif,image/webp")
             .call()
             .ok()?;
         if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let target = response.headers().get("location")?.to_str().ok()?;
-            url = image_url(url.join(target).ok()?.as_str())?;
+            url = redirect(&url, target)?;
             continue;
         }
         if !active() || !response.status().is_success() {
             return None;
         }
-        let data = response
-            .body_mut()
-            .with_config()
-            .limit(2 * 1024 * 1024)
-            .read_to_vec()
-            .ok()?;
-        if !active() {
+        let data = read_picture(response.body_mut().as_reader(), budget, || {
+            active() && Instant::now() < until
+        })?;
+        if !active() || Instant::now() >= until {
             return None;
         }
         return media::bounded_image(&data, 512, 320);
@@ -199,9 +323,105 @@ fn fetch_one(
     None
 }
 
+fn redirect(base: &Url, target: &str) -> Option<Url> {
+    image_url(base.join(target).ok()?.as_str())
+}
+
+// Charge even truncated or malformed responses. Stop at the batch ceiling
+// without probing the network for another byte.
+fn read_picture(
+    mut input: impl Read,
+    budget: &mut usize,
+    active: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buf = [0; 16384];
+    while active() && *budget > 0 {
+        let limit = buf
+            .len()
+            .min(*budget)
+            .min(media::MAX_COMPRESSED + 1 - data.len());
+        let count = input.read(&mut buf[..limit]).ok()?;
+        *budget -= count;
+        if count == 0 {
+            return Some(data);
+        }
+        if data.len() + count > media::MAX_COMPRESSED {
+            return None;
+        }
+        data.extend_from_slice(&buf[..count]);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_shares_bytes_and_pixels_only_after_grant() {
+        let session = SessionPictures::default();
+        let urls: Vec<_> = (0..7)
+            .map(|i| format!("https://example.test/{i}"))
+            .collect();
+        let first = session.load_with(&urls, &|| true, |missing, left| {
+            assert_eq!(missing.len(), 6);
+            *left -= 123;
+            vec![RemotePicture {
+                url: missing[0].clone(),
+                width: 2,
+                height: 2,
+                original_size: (2, 2),
+                rgba: vec![0; 16],
+            }]
+        });
+        let second = session.load_with(&urls, &|| true, |missing, left| {
+            assert_eq!(missing.len(), 5);
+            assert_eq!(*left, BATCH_BYTES - 123);
+            *left = 0;
+            vec![]
+        });
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(
+            session
+                .load_with(&urls[1..], &|| true, |_, _| unreachable!())
+                .is_empty()
+        );
+        assert!(
+            session
+                .load_with(&urls, &|| false, |_, _| unreachable!())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn redirects_and_batch_limits() {
+        let base = image_url("https://images.example.test/a").unwrap();
+        for target in [
+            "http://example.test",
+            "//127.0.0.1",
+            "//nas.local",
+            "//single",
+            "//example.test:80",
+            "//a.localhost.",
+        ] {
+            assert!(redirect(&base, target).is_none());
+        }
+        assert_eq!(redirect(&base, "b").unwrap().path(), "/b");
+        for ip in ["127.0.0.1", "::1", "10.0.0.2", "fc00::1", "169.254.169.254"] {
+            assert!(!allowed_resolution(
+                &base.as_str().parse().unwrap(),
+                ip.parse().unwrap()
+            ));
+        }
+        let mut left = BATCH_BYTES;
+        assert!(read_picture(std::io::repeat(0), &mut left, || true).is_none());
+        assert_eq!(left, BATCH_BYTES - media::MAX_COMPRESSED - 1);
+        let mut left = 12;
+        assert!(read_picture(std::io::repeat(0), &mut left, || true).is_none());
+        assert_eq!(left, 0);
+        assert!(media::bounded_image(b"broken", 512, 320).is_none());
+    }
 
     #[test]
     fn cancelled_batch_stops_before_requests() {

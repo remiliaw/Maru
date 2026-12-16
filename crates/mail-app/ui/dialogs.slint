@@ -27,6 +27,11 @@ export component AccountDialog inherits Overlay {
     callback cancel-authorization;
     callback remove;
     property <bool> confirm-remove;
+    property <bool> unchanged: root.editing && !root.form.needs-authorization
+        && root.draft.email == root.form.email && root.draft.oauth-mode == root.form.oauth-mode
+        && root.imap-host == root.form.imap-host && root.imap-port == root.form.imap-port
+        && root.smtp-host == root.form.smtp-host && root.smtp-port == root.form.smtp-port
+        && root.imap-starttls == root.form.imap-starttls && root.smtp-starttls == root.form.smtp-starttls;
     property <bool> oauth-only: root.draft.oauth-required || root.draft.oauth-mode != 0;
     in property <[string]> provider-names;
     in property <bool> busy;
@@ -58,6 +63,7 @@ export component AccountDialog inherits Overlay {
         }
     }
     function server-edited() {
+        secret.text = "";
         root.draft.imap-host = root.imap-host;
         root.draft.imap-port = root.imap-port;
         root.draft.imap-starttls = root.imap-starttls;
@@ -121,15 +127,20 @@ export component AccountDialog inherits Overlay {
                     ComboBox { height: 34px;
                         model: ["自动选择登录方式", "Microsoft OAuth2", "Google OAuth2"];
                         current-index: root.draft.oauth-mode;
-                        enabled: !root.busy && !root.managed;
+                        enabled: !root.busy;
                         selected => {
                             root.draft.oauth-mode = self.current-index;
                             secret.text = "";
                             root.edited();
                         }
                     }
+                    if root.editing && !root.unchanged: Caption {
+                        text: (root.form.needs-authorization ? "无法确认原凭据与服务器的绑定。请核对服务器设置，" : "账号或服务器设置已更改，请")
+                            + (root.oauth-only ? "重新登录授权。" : "重新输入应用密码或授权码。");
+                        wrap: word-wrap;
+                    }
                     secret := LineEdit { height: 34px;
-                        placeholder-text: root.draft.email == root.form.email && root.form.email != "" ? "留空以沿用已保存的授权码" : "应用密码或授权码";
+                        placeholder-text: root.unchanged && !root.oauth-only ? "留空以沿用已保存的授权码" : "应用密码或授权码";
                         input-type: password; enabled: !root.busy && !root.oauth-only; edited => { root.edited(); }
                     }
                     Text {
@@ -205,6 +216,7 @@ export component AccountDialog inherits Overlay {
                         clicked => { root.authorize(root.draft); }
                     }
                     if !root.oauth-only: Button { height: 34px; text: root.busy ? "正在连接…" : "测试连接"; enabled: !root.busy; clicked => { root.verify(root.draft, secret.text); } }
+                    if root.managed && root.unchanged: Button { height: 34px; text: "保存设置"; enabled: !root.busy; clicked => { root.save(root.draft, ""); } }
                     if !root.oauth-only: Button { height: 34px; text: "保存账号"; primary: true; enabled: !root.busy && root.valid; clicked => { root.save(root.draft, secret.text); } }
                     Button {
                         height: 34px;

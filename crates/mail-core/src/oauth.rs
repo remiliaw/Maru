@@ -1,8 +1,11 @@
 //! Native-app authorization and account-bound credentials for IMAP and SMTP.
+mod binding;
 mod callback;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod vault;
+use binding::Material;
+pub use binding::{Binding, Grant};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -19,9 +22,7 @@ use url::Url;
 
 use crate::{
     BackendEvent, OAuthPhase, OAuthProvider, ServerConfig, ServiceError,
-    credentials::{
-        CredentialError, CredentialService, CredentialStore, KeyringCredentialStore, Secret,
-    },
+    credentials::{CredentialError, CredentialService, CredentialStore, Secret},
 };
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -239,7 +240,7 @@ impl TokenReply {
 /// The per-account lock serializes refresh rotation and vault writes on blocking workers.
 pub struct OAuthAccount {
     account: String,
-    email: String,
+    binding: Binding,
     config: OAuthConfig,
     store: Arc<dyn CredentialStore>,
     events: broadcast::Sender<BackendEvent>,
@@ -256,22 +257,31 @@ impl fmt::Debug for OAuthAccount {
 
 impl OAuthAccount {
     pub fn new(
-        account: String,
-        email: String,
+        profile: &crate::AccountConfig,
+        store: Arc<dyn CredentialStore>,
         config: OAuthConfig,
         events: broadcast::Sender<BackendEvent>,
     ) -> Result<Self, OAuthError> {
+        let account = profile.id.clone();
         if config.client_id.trim().is_empty()
             || account.trim().is_empty()
             || account.chars().any(char::is_control)
+            || !config
+                .provider
+                .accepts(CredentialService::Imap, &profile.imap.host)
+            || !config
+                .provider
+                .accepts(CredentialService::Smtp, &profile.smtp.host)
+            || !profile.imap.username.eq_ignore_ascii_case(&profile.email)
+            || !profile.smtp.username.eq_ignore_ascii_case(&profile.email)
         {
             return Err(OAuthError::Configuration);
         }
         Ok(Self {
             account,
-            email,
+            binding: Binding::new(profile, Some(config.provider)),
             config,
-            store: Arc::new(KeyringCredentialStore),
+            store,
             events,
             retired: Mutex::new(false),
             #[cfg(test)]
@@ -293,19 +303,15 @@ impl OAuthAccount {
         });
     }
 
-    pub async fn authorize(self: &Arc<Self>) -> Result<(), OAuthError> {
-        self.authorize_until(std::future::pending()).await
-    }
-
     pub async fn authorize_until(
         self: &Arc<Self>,
         cancel: impl Future<Output = ()>,
-    ) -> Result<(), OAuthError> {
+    ) -> Result<Grant, OAuthError> {
         let result = self
             .browser_flow(cancel, |url| open::that_detached(url.as_str()))
             .await;
         let phase = match &result {
-            Ok(()) => OAuthPhase::Authorized,
+            Ok(_) => OAuthPhase::Authorized,
             Err(OAuthError::Cancelled) => OAuthPhase::Cancelled,
             Err(OAuthError::Timeout) => OAuthPhase::TimedOut,
             Err(_) => OAuthPhase::Failed,
@@ -318,7 +324,7 @@ impl OAuthAccount {
         self: &Arc<Self>,
         cancel: impl Future<Output = ()>,
         open_browser: impl FnOnce(Url) -> std::io::Result<()> + Send + 'static,
-    ) -> Result<(), OAuthError> {
+    ) -> Result<Grant, OAuthError> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| OAuthError::Callback)?;
@@ -326,7 +332,13 @@ impl OAuthAccount {
         let redirect = format!("http://{addr}/");
         let verifier = nonce()?;
         let state = nonce()?;
-        let url = authorization_url(&self.config, &redirect, &verifier, &state, &self.email)?;
+        let url = authorization_url(
+            &self.config,
+            &redirect,
+            &verifier,
+            &state,
+            &self.binding.email,
+        )?;
         spawn_blocking(move || open_browser(url))
             .await
             .map_err(|_| OAuthError::Browser)?
@@ -343,7 +355,7 @@ impl OAuthAccount {
             if *guard {
                 return Err(OAuthError::Cancelled);
             }
-            let _vault_lock = vault::lock(&this.account)?;
+
             let tokens = this
                 .request(vec![
                     ("grant_type", "authorization_code"),
@@ -352,7 +364,10 @@ impl OAuthAccount {
                     ("code_verifier", &verifier),
                 ])?
                 .tokens(&this.config, None)?;
-            vault::save(this.store.as_ref(), &this.account, &tokens)
+            Ok(Grant {
+                binding: this.binding.clone(),
+                material: Material::OAuth(tokens),
+            })
         })
         .await
         .map_err(|_| OAuthError::Transport)?
@@ -404,7 +419,10 @@ impl OAuthAccount {
             return Err(OAuthError::Cancelled);
         }
         let _vault_lock = vault::lock(&self.account)?;
-        let tokens = vault::load(self.store.as_ref(), &self.account)?
+        let tokens = self
+            .binding
+            .load(self.store.as_ref())?
+            .into_tokens()
             .filter(|t| t.provider == self.config.provider && t.client_id == self.config.client_id)
             .ok_or(OAuthError::Reauthorize)?;
         if tokens.expires > now().saturating_add(60) {
@@ -416,8 +434,16 @@ impl OAuthAccount {
                 ("refresh_token", &tokens.refresh),
             ])?
             .tokens(&self.config, Some(tokens.refresh))?;
-        vault::save(self.store.as_ref(), &self.account, &fresh)?;
-        Ok(Secret::new(fresh.access))
+        let secret = Secret::new(fresh.access.clone());
+        vault::save(
+            self.store.as_ref(),
+            &self.account,
+            &Grant {
+                binding: self.binding.clone(),
+                material: Material::OAuth(fresh),
+            },
+        )?;
+        Ok(secret)
     }
 
     pub(crate) async fn protocol_token(
@@ -426,9 +452,9 @@ impl OAuthAccount {
         service: CredentialService,
         server: &ServerConfig,
     ) -> Result<Secret, ServiceError> {
-        if self.account != account
+        if !self.binding.accepts(account, service, server)
             || !self.config.provider.accepts(service, &server.host)
-            || !server.username.eq_ignore_ascii_case(&self.email)
+            || !server.username.eq_ignore_ascii_case(&self.binding.email)
         {
             return Err(ServiceError::InvalidServer);
         }
@@ -443,10 +469,13 @@ impl OAuthAccount {
         }
     }
 
-    pub async fn clear_saved(account: String) -> Result<(), OAuthError> {
+    pub async fn clear_saved(
+        account: String,
+        store: Arc<dyn CredentialStore>,
+    ) -> Result<(), OAuthError> {
         spawn_blocking(move || {
             let _lock = vault::lock(&account)?;
-            vault::clear(&KeyringCredentialStore, &account)
+            vault::clear(store.as_ref(), &account)
         })
         .await
         .map_err(|_| OAuthError::Transport)?

@@ -1,5 +1,35 @@
 use super::*;
-use crate::{TlsMode, credentials::MemoryCredentialStore};
+use crate::{
+    TlsMode,
+    credentials::{KeyringCredentialStore, MemoryCredentialStore},
+};
+
+fn profile(id: &str) -> crate::AccountConfig {
+    let email = format!("{id}@example.test");
+    let imap = ServerConfig {
+        host: "imap.gmail.com".into(),
+        username: email.clone(),
+        port: 993,
+        tls: TlsMode::Tls,
+    };
+    crate::AccountConfig {
+        id: id.into(),
+        display_name: id.into(),
+        email,
+        smtp: ServerConfig {
+            host: "smtp.gmail.com".into(),
+            port: 465,
+            ..imap.clone()
+        },
+        imap,
+        provider_id: None,
+        imap_security: TlsMode::Tls,
+        smtp_security: TlsMode::Tls,
+        requires_imap_id: false,
+        smtp_auto_saves_sent: false,
+        disable_sent_copy: false,
+    }
+}
 use std::{collections::HashMap, net::SocketAddr};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -150,8 +180,8 @@ async fn cancelling_browser_wait_releases_the_port_without_exchanging_a_code() {
     let (events, _) = broadcast::channel(8);
     let account = Arc::new(
         OAuthAccount::new(
-            "fixture-cancel".into(),
-            "member@example.test".into(),
+            &profile("fixture-cancel"),
+            Arc::new(MemoryCredentialStore::default()),
             config(OAuthProvider::Google),
             events,
         )
@@ -184,7 +214,7 @@ async fn cancelling_browser_wait_releases_the_port_without_exchanging_a_code() {
         address
     };
     let (result, address) = tokio::join!(flow, cancel);
-    assert_eq!(result, Err(OAuthError::Cancelled));
+    assert!(matches!(result, Err(OAuthError::Cancelled)));
     assert!(TcpStream::connect(address).await.is_err());
 }
 
@@ -225,13 +255,13 @@ async fn exchange_refresh_rotation_single_flight_and_reauthorization() {
     let tokens = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (events, mut rx) = broadcast::channel(16);
     let mut account = OAuthAccount::new(
-        "a".into(),
-        "a@example.test".into(),
+        &profile("a"),
+        Arc::new(MemoryCredentialStore::default()),
         config(OAuthProvider::Google),
         events,
     )
     .unwrap();
-    account.store = Arc::new(MemoryCredentialStore::default());
+
     account.test_endpoint = Some(format!("http://{}/token", tokens.local_addr().unwrap()));
     let account = Arc::new(account);
     let access = nonce().unwrap().repeat(75);
@@ -258,11 +288,23 @@ async fn exchange_refresh_rotation_single_flight_and_reauthorization() {
         assert_eq!(challenge(&form["code_verifier"]), q["code_challenge"]);
     };
     let (result, ()) = tokio::join!(login, simulated_provider);
-    result.unwrap();
+    let grant = result.unwrap();
+    assert!(vault::load(account.store.as_ref(), "a").unwrap().is_none());
+    let db = crate::storage::Storage::open(":memory:").await.unwrap();
+    Grant::persist(
+        &db,
+        account.store.clone(),
+        &profile("a"),
+        Some(OAuthProvider::Google),
+        Some(grant),
+        true,
+    )
+    .await
+    .unwrap();
     let server = ServerConfig {
         host: "imap.gmail.com".into(),
         port: 993,
-        username: account.email.clone(),
+        username: account.binding.email.clone(),
         tls: TlsMode::Tls,
     };
     let smtp = ServerConfig {
@@ -288,11 +330,51 @@ async fn exchange_refresh_rotation_single_flight_and_reauthorization() {
     assert!(vault::load(account.store.as_ref(), "b").unwrap().is_none());
     let expire = || {
         let mut t = vault::load(account.store.as_ref(), "a").unwrap().unwrap();
-        t.expires = now() + 5;
+        let Material::OAuth(tokens) = &mut t.material else {
+            panic!()
+        };
+        tokens.expires = now() + 5;
         vault::save(account.store.as_ref(), "a", &t).unwrap();
     };
     let rotated = nonce().unwrap();
     expire();
+    let mut modified = profile("a");
+    modified.smtp.port = 587;
+    let mut changed = OAuthAccount::new(
+        &modified,
+        account.store.clone(),
+        config(OAuthProvider::Google),
+        account.events.clone(),
+    )
+    .unwrap();
+    changed.test_endpoint.clone_from(&account.test_endpoint);
+    let changed = Arc::new(changed);
+    assert_eq!(
+        changed
+            .protocol_token("a", CredentialService::Imap, &server)
+            .await
+            .unwrap_err(),
+        ServiceError::ReauthorizationRequired
+    );
+    assert_eq!(
+        account
+            .protocol_token("a", CredentialService::Smtp, &modified.smtp)
+            .await
+            .unwrap_err(),
+        ServiceError::InvalidServer
+    );
+    assert!(
+        !Binding::new(&profile("a"), Some(OAuthProvider::Microsoft))
+            .trusted(account.store.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !Binding::new(&profile("a"), None)
+            .trusted(account.store.clone())
+            .await
+            .unwrap()
+    );
     let next = nonce().unwrap();
     let reply = serde_json::json!({"access_token":next,"refresh_token":rotated,"expires_in":3600,"token_type":"bearer"});
     let (imap, smtp, form) = tokio::join!(
@@ -311,6 +393,8 @@ async fn exchange_refresh_rotation_single_flight_and_reauthorization() {
     assert_eq!(
         vault::load(account.store.as_ref(), "a")
             .unwrap()
+            .unwrap()
+            .into_tokens()
             .unwrap()
             .refresh,
         rotated
@@ -337,11 +421,304 @@ fn native_vault_round_trip_with_long_tokens() {
         client_id: "local-fixture".into(),
         provider: OAuthProvider::Microsoft,
     };
+    let value = Grant {
+        binding: Binding::new(&profile(&account), Some(OAuthProvider::Microsoft)),
+        material: Material::OAuth(value),
+    };
     let store = KeyringCredentialStore;
     let result = vault::save(&store, &account, &value).and_then(|()| vault::load(&store, &account));
     let cleanup = vault::clear(&store, &account);
     cleanup.unwrap();
-    let stored = result.unwrap().unwrap();
+    let stored = result.unwrap().unwrap().into_tokens().unwrap();
+    let value = value.into_tokens().unwrap();
     assert!(stored.access == value.access && stored.refresh == value.refresh);
     assert!(vault::load(&store, &account).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn password_binding_requires_both_endpoints_identity_and_method() {
+    use crate::{credentials::AuthMethod, storage::Storage};
+    let db = Storage::open(":memory:").await.unwrap();
+    let store = Arc::new(MemoryCredentialStore::default());
+    let p = profile("binding");
+    let secret = Secret::new(nonce().unwrap());
+    let original = Binding::new(&p, None);
+    for service in [CredentialService::Imap, CredentialService::Smtp] {
+        store.save(&p.id, service, &secret).unwrap();
+    }
+    db.save_profile(&p, None, true).await.unwrap();
+    assert_eq!(
+        original.password(store.clone()).await.unwrap_err(),
+        ServiceError::ReauthorizationRequired
+    );
+    assert!(
+        Grant::persist(&db, store.clone(), &p, None, None, true)
+            .await
+            .is_err()
+    );
+    Grant::persist(
+        &db,
+        store.clone(),
+        &p,
+        None,
+        Some(Grant::password(&p, &secret)),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(original.password(store.clone()).await.unwrap().expose() == secret.expose());
+    let mut harmless = p.clone();
+    harmless.display_name.push('x');
+    harmless.disable_sent_copy = true;
+    Grant::persist(&db, store.clone(), &harmless, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(original, Binding::new(&harmless, None));
+    let changes: [fn(&mut crate::AccountConfig); 10] = [
+        |c| c.imap.host.push('x'),
+        |c| c.smtp.host.push('x'),
+        |c| c.imap.port += 1,
+        |c| c.smtp.port += 1,
+        |c| c.imap.tls = TlsMode::StartTls,
+        |c| c.smtp.tls = TlsMode::StartTls,
+        |c| c.email.push('x'),
+        |c| c.imap.username.push('x'),
+        |c| c.smtp.username.push('x'),
+        |c| c.id.push('x'),
+    ];
+    for change in changes {
+        let mut changed = p.clone();
+        change(&mut changed);
+        let binding = Binding::new(&changed, None);
+        assert_eq!(
+            binding.password(store.clone()).await.unwrap_err(),
+            ServiceError::ReauthorizationRequired
+        );
+        let auth = AuthMethod::BoundPassword(Arc::new(binding));
+        for (service, server) in [
+            (CredentialService::Imap, &changed.imap),
+            (CredentialService::Smtp, &changed.smtp),
+        ] {
+            assert_eq!(
+                auth.secret(&changed.id, service, server, store.clone())
+                    .await
+                    .unwrap_err(),
+                ServiceError::ReauthorizationRequired
+            );
+        }
+    }
+    for provider in [OAuthProvider::Google, OAuthProvider::Microsoft] {
+        assert!(
+            !Binding::new(&p, Some(provider))
+                .trusted(store.clone())
+                .await
+                .unwrap()
+        );
+    }
+    let mut changed = p.clone();
+    changed.smtp.port += 1;
+    let stale = AuthMethod::BoundPassword(Arc::new(original.clone()));
+    assert_eq!(
+        stale
+            .secret(&p.id, CredentialService::Smtp, &changed.smtp, store.clone())
+            .await
+            .unwrap_err(),
+        ServiceError::InvalidServer
+    );
+    let replacement = Secret::new(nonce().unwrap());
+    Grant::persist(
+        &db,
+        store.clone(),
+        &changed,
+        None,
+        Some(Grant::password(&changed, &replacement)),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(original.password(store.clone()).await.is_err());
+    let auth = AuthMethod::BoundPassword(Arc::new(Binding::new(&changed, None)));
+    for (service, server) in [
+        (CredentialService::Imap, &changed.imap),
+        (CredentialService::Smtp, &changed.smtp),
+    ] {
+        assert!(
+            auth.secret(&changed.id, service, server, store.clone())
+                .await
+                .unwrap()
+                .expose()
+                == replacement.expose()
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_sqlite_commit_restores_previous_bank_and_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.sqlite");
+    let db = crate::storage::Storage::open(&path).await.unwrap();
+    let store = Arc::new(MemoryCredentialStore::default());
+    let mut p = profile("rollback");
+    let old = Secret::new(nonce().unwrap());
+    Grant::persist(
+        &db,
+        store.clone(),
+        &p,
+        None,
+        Some(Grant::password(&p, &old)),
+        true,
+    )
+    .await
+    .unwrap();
+    let before = db.profiles().await.unwrap();
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TRIGGER reject_update BEFORE UPDATE ON account_profiles BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+    ).unwrap();
+    p.imap.host.push('x');
+    let new = Secret::new(nonce().unwrap());
+    assert!(
+        Grant::persist(
+            &db,
+            store.clone(),
+            &p,
+            None,
+            Some(Grant::password(&p, &new)),
+            true
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(before, db.profiles().await.unwrap());
+    assert!(
+        Binding::new(&before[0].0, None)
+            .password(store.clone())
+            .await
+            .unwrap()
+            .expose()
+            == old.expose()
+    );
+    assert!(Binding::new(&p, None).password(store).await.is_err());
+}
+
+#[tokio::test]
+async fn modified_sqlite_profile_blocks_sync_and_queued_retry_before_network() {
+    use crate::{
+        BackendCommand,
+        scheduler::AccountScheduler,
+        smtp_client::{PreparedMail, send_prepared},
+        storage::Storage,
+    };
+    let db = Storage::open(":memory:").await.unwrap();
+    let store = Arc::new(MemoryCredentialStore::default());
+    let mut scheduler =
+        AccountScheduler::new(db.clone(), Duration::from_secs(60)).with_credentials(store.clone());
+    let mut p = profile("retry");
+    p.imap.host = "127.0.0.1".into();
+    p.smtp.host = "127.0.0.1".into();
+    let other = profile("independent");
+    for target in [&p, &other] {
+        let secret = Secret::new(nonce().unwrap());
+        scheduler
+            .save_authorized(target, None, Some(Grant::password(target, &secret)))
+            .await
+            .unwrap();
+    }
+    let mail = PreparedMail {
+        message_id: "<fixture@example.test>".into(),
+        reverse_path: Some(p.email.clone()),
+        recipients: vec![other.email.clone()],
+        mime: vec![],
+    };
+    let id = db
+        .enqueue_mail(p.id.clone(), "fixture".into(), String::new(), mail)
+        .await
+        .unwrap();
+    let first = db.claim_delivery(p.id.clone(), 10).await.unwrap().unwrap();
+    db.delivery_failed(&p.id, id, first.stage, Some(20), "offline".into())
+        .await
+        .unwrap();
+    p.smtp.port += 1;
+    db.save_profile(&p, None, false).await.unwrap();
+    assert!(!scheduler.trusted(&p, None).await.unwrap());
+    let mut events = scheduler.subscribe();
+    scheduler.desktop_foreground(&other).await.unwrap();
+    for manual in [false, true] {
+        if manual {
+            scheduler
+                .handle(BackendCommand::SyncAccount {
+                    account_id: p.id.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let BackendEvent::AccountSync {
+                    account_id,
+                    status: crate::SyncStatus::Failed { message },
+                    retry_in_seconds,
+                } = events.recv().await.unwrap()
+                {
+                    assert_eq!(account_id, p.id);
+                    assert!(message.contains("重新授权"));
+                    assert!(retry_in_seconds.is_none());
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let retry = db.claim_delivery(p.id.clone(), 20).await.unwrap().unwrap();
+    let auth = scheduler.authentication(&p.id).unwrap();
+    assert_eq!(
+        send_prepared(
+            &p.smtp,
+            &p.id,
+            store.clone(),
+            auth,
+            &retry.mail,
+            Duration::from_secs(1)
+        )
+        .await,
+        Err(ServiceError::ReauthorizationRequired)
+    );
+    scheduler
+        .handle(BackendCommand::RemoveAccount {
+            account_id: p.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(vault::load(store.as_ref(), &p.id).unwrap().is_none());
+    assert!(scheduler.trusted(&other, None).await.unwrap());
+}
+
+pub(crate) async fn reauthorized(
+    service: CredentialService,
+) -> (crate::credentials::AuthMethod, String, Secret) {
+    let mut p = profile(&nonce().unwrap());
+    let db = crate::storage::Storage::open(":memory:").await.unwrap();
+    let store = Arc::new(MemoryCredentialStore::default());
+    for port in [465, 587] {
+        p.smtp.port = port;
+        let secret = Secret::new(nonce().unwrap());
+        Grant::persist(
+            &db,
+            store.clone(),
+            &p,
+            None,
+            Some(Grant::password(&p, &secret)),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    let auth = crate::credentials::AuthMethod::BoundPassword(Arc::new(Binding::new(&p, None)));
+    let server = if service == CredentialService::Imap {
+        &p.imap
+    } else {
+        &p.smtp
+    };
+    let secret = auth.secret(&p.id, service, server, store).await.unwrap();
+    (auth, server.username.clone(), secret)
 }

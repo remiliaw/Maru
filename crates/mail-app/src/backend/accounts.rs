@@ -5,6 +5,11 @@ use slint::Model;
 impl Backend {
     pub(super) async fn refresh_profiles(&mut self) -> Result<()> {
         self.profiles = self.db.profiles().await?;
+        for (config, provider) in &self.profiles {
+            if matches!(self.accounts.trusted(config, *provider).await, Ok(false)) {
+                self.reauthorize.insert(config.id.clone());
+            }
+        }
         self.publish_accounts().await
     }
 
@@ -68,6 +73,7 @@ impl Backend {
     }
 
     pub(super) fn settings(&mut self, add: bool) {
+        self.verified = None;
         self.settings_account = self
             .active
             .as_ref()
@@ -84,6 +90,7 @@ impl Backend {
                 OAuthProvider::Google => 2,
             };
         }
+        form.needs_authorization = saved.is_some_and(|(c, _)| self.reauthorize.contains(&c.id));
         let editing = saved.is_some();
         let managed = saved.is_some_and(|(_, provider)| provider.is_some());
         post(&self.ui, move |window| {
@@ -138,7 +145,7 @@ impl Backend {
         self.flush_draft().await?;
         self.stop_sync_for_switch();
         self.aggregate = false;
-        self.db.save_profile(&config, provider, true).await?;
+        self.db.select_profile(&config, provider).await?;
         self.activate(config).await
     }
 
@@ -234,13 +241,55 @@ impl Backend {
         }
     }
 
+    pub(super) fn identify_settings(&self, config: &mut AccountConfig) -> Result<()> {
+        if let Some(id) = &self.settings_account {
+            let (saved, _) = self
+                .profiles
+                .iter()
+                .find(|(c, _)| &c.id == id)
+                .context("账号已删除")?;
+            config.display_name.clone_from(&saved.display_name);
+            config.id.clone_from(id);
+        } else {
+            ensure!(
+                !self
+                    .profiles
+                    .iter()
+                    .any(|(c, _)| c.id.eq_ignore_ascii_case(&config.id)),
+                "此账号已存在，请在账号设置中编辑"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn commit_settings(
+        &mut self,
+        config: AccountConfig,
+        provider: Option<OAuthProvider>,
+        grant: Option<Grant>,
+    ) -> Result<()> {
+        self.flush_draft().await?;
+        self.accounts
+            .save_authorized(&config, provider, grant)
+            .await?;
+        if let Some(active) = &self.active
+            && active.config.id == config.id
+        {
+            active.imap.retire();
+        }
+        self.reset_view_tasks().await;
+        self.verified = None;
+        self.reauthorize.remove(&config.id);
+        self.refresh_profiles().await?;
+        self.aggregate = false;
+        self.activate(config).await
+    }
+
     pub(super) fn authorize(&mut self, form: &AccountForm) -> Result<()> {
         ensure!(self.login.is_none(), "授权正在进行");
         ensure!(!self.mutating && !self.file_busy, "请等待当前操作完成");
         let (mut config, provider) = account::parse_oauth(form)?;
-        if let Some(id) = &self.settings_account {
-            config.id.clone_from(id);
-        }
+        self.identify_settings(&mut config)?;
         let oauth = self.accounts.oauth_account(&config, provider)?;
         let (cancel, rx) = oneshot::channel();
         self.login = Some((config.id.clone(), Some(cancel)));
@@ -260,7 +309,7 @@ impl Backend {
         &mut self,
         config: AccountConfig,
         provider: OAuthProvider,
-        result: Result<()>,
+        result: Result<Grant>,
     ) {
         self.login = None;
         post(&self.ui, |window| {
@@ -268,15 +317,13 @@ impl Backend {
             window.set_auth_exchanging(false);
         });
         let result = async {
-            result?;
-            self.reauthorize.remove(&config.id);
-            ensure!(!self.mutating && !self.file_busy, "请等待当前操作完成");
-            self.db.save_profile(&config, Some(provider), true).await?;
-            self.refresh_profiles().await?;
-            // A delivery may finish independently with its own captured account and credentials.
-            self.stop_sync_for_switch();
-            self.aggregate = false;
-            self.activate(config).await?;
+            let grant = result?;
+            ensure!(
+                !self.sending && !self.mutating && !self.file_busy,
+                "请等待当前操作完成"
+            );
+            self.commit_settings(config, Some(provider), Some(grant))
+                .await?;
             post(&self.ui, |window| window.set_modal(0));
             Ok::<_, anyhow::Error>(())
         }
@@ -355,6 +402,9 @@ impl Backend {
                 account_id: id.clone(),
             })
             .await?;
+        if let Some(active) = &self.active {
+            active.imap.retire();
+        }
         self.composer = None;
         self.account_states.remove(&id);
         self.reauthorize.remove(&id);

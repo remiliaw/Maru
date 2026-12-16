@@ -31,6 +31,27 @@ impl Storage {
         }).await
     }
 
+    /// Selection must not overwrite a profile changed since the last read.
+    pub async fn select_profile(
+        &self,
+        config: &AccountConfig,
+        provider: Option<OAuthProvider>,
+    ) -> Result<()> {
+        let expected = config.clone();
+        self.call(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (payload, oauth): (String, Option<String>) = tx.query_row(
+                "SELECT config,oauth FROM account_profiles WHERE account_id=?1", [&expected.id],
+                |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let current: AccountConfig = serde_json::from_str(&payload).map_err(|_| StorageError::Profile)?;
+            let method: Option<OAuthProvider> = oauth.as_deref().map(serde_json::from_str).transpose().map_err(|_| StorageError::Profile)?;
+            if expected != current || provider != method {return Err(StorageError::Profile);}
+            tx.execute("INSERT INTO desktop_values VALUES ('active-account',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[payload])?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+
     pub async fn profiles(&self) -> Result<Vec<(AccountConfig, Option<OAuthProvider>)>> {
         self.call(|db| {
             let mut stmt = db.prepare(

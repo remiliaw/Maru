@@ -132,6 +132,7 @@ pub(crate) enum MessageChange {
 /// background discovery, flag scans or sent-copy uploads.
 #[derive(Clone)]
 pub struct ImapClient {
+    shutdown: tokio::sync::broadcast::Sender<()>,
     requests: mpsc::Sender<Request>,
     background: mpsc::Sender<Request>,
     #[cfg(feature = "mail-services")]
@@ -198,20 +199,31 @@ impl ImapClient {
             tls: tls.into(),
             requires_imap_id,
         };
+        let (shutdown, mut stop) = tokio::sync::broadcast::channel(1);
         thread::Builder::new()
             .name("maru-imap".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    tokio::join!(biased; worker.run(receiver), worker.run(sync));
+                    tokio::select! {
+                        biased;
+                        _ = stop.recv() => {},
+                        _ = async {tokio::join!(biased; worker.run(receiver), worker.run(sync));} => {},
+                    }
                 })
             })
             .map_err(|_| ServiceError::WorkerUnavailable)?;
         Ok(Self {
+            shutdown,
             requests,
             background,
             #[cfg(feature = "mail-services")]
             account_id: client_account_id,
         })
+    }
+
+    /// Retire both queues and cached sessions, including outstanding client clones.
+    pub fn retire(&self) {
+        let _ = self.shutdown.send(());
     }
 
     pub async fn check_connection(&self) -> Result<()> {
@@ -1428,6 +1440,31 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
         net::TcpListener,
     };
+
+    #[cfg(feature = "mail-services")]
+    #[tokio::test]
+    async fn reauthorized_password_logs_in_to_mock_imap() {
+        let (auth, user, secret) = crate::oauth::tests::reauthorized(CredentialService::Imap).await;
+        let (client, server) = tokio::io::duplex(2048);
+        let wire = async {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert!(
+                line.contains(" LOGIN ") && line.contains(&user) && line.contains(secret.expose())
+            );
+            let tag = line.split_whitespace().next().unwrap();
+            server
+                .write_all(format!("{tag} OK authenticated\r\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            authenticate_session(Client::new(client), &auth, &user, secret.expose()),
+            wire
+        );
+        assert!(result.is_ok());
+    }
 
     #[tokio::test]
     async fn xoauth2_continuation_sends_bearer_and_acknowledges_error() {
