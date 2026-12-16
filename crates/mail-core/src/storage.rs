@@ -166,6 +166,7 @@ pub(crate) struct FolderState {
     pub high_uid: u32,
     pub revision: i64,
     pub uids: Vec<u32>,
+    next_scan: Option<u32>,
 }
 
 pub(crate) struct BodyState {
@@ -434,10 +435,27 @@ impl Storage {
                 "SELECT account_id,remote_name,uid_validity,last_synced_uid,revision FROM folders WHERE id=?1 AND account_id=?2",
                 params![folder_id,account], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).optional()?.ok_or(StorageError::NotFound)?;
-            let uids = tx.prepare("SELECT uid FROM (SELECT uid FROM messages WHERE folder_id=?1 ORDER BY uid DESC LIMIT 10000) ORDER BY uid")?
-                .query_map([&folder_id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            // Keep recent messages current while rotating through older cached
+            // UIDs. Advance the cursor only when this snapshot is committed.
+            let mut uids = tx.prepare("SELECT uid FROM messages WHERE folder_id=?1 ORDER BY uid DESC LIMIT 10001")?
+                .query_map([&folder_id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<u32>>>()?;
+            let mut next_scan = None;
+            if uids.len() > 10_000 {
+                uids.truncate(8000);
+                let mut older = tx.prepare("SELECT uid FROM messages WHERE folder_id=?1 AND uid<?2
+                    AND uid>coalesce((SELECT after_uid FROM folder_scan WHERE folder_id=?1),0)
+                    ORDER BY uid LIMIT 2001")?
+                    .query_map(params![folder_id,uids[7999]], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<u32>>>()?;
+                if older.len() > 2000 {
+                    older.truncate(2000);
+                    next_scan = older.last().copied();
+                }
+                uids.extend(older.into_iter().rev());
+            }
+            uids.reverse();
             tx.commit()?;
-            Ok(FolderState { folder_id, account_id, remote_name, validity, high_uid, revision, uids })
+            Ok(FolderState { folder_id, account_id, remote_name, validity, high_uid, revision, uids, next_scan })
         }).await
     }
 
@@ -592,12 +610,23 @@ impl Storage {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let updated = tx.execute(
-                "UPDATE folders SET uid_validity=?2,last_synced_uid=?3,revision=revision+1 WHERE id=?1 AND revision=?4 AND account_id=?5",
-                params![state.folder_id, delta.validity, delta.high_uid, state.revision, state.account_id],
+                "UPDATE folders SET uid_validity=?2,last_synced_uid=?3,revision=revision+1 WHERE id=?1 AND revision=?4 AND account_id=?5 AND uid_validity IS ?6",
+                params![state.folder_id, delta.validity, delta.high_uid, state.revision, state.account_id, state.validity],
             )?;
             if updated == 0 { return Err(StorageError::Stale); }
             if state.validity != Some(delta.validity) {
                 tx.execute("DELETE FROM messages WHERE folder_id=?1", [&state.folder_id])?;
+            } else if !delta.removed.is_empty() {
+                let mut remove = tx.prepare("DELETE FROM messages WHERE folder_id=?1 AND uid=?2")?;
+                for uid in delta.removed {
+                    remove.execute(params![state.folder_id, uid])?;
+                }
+            }
+            if let Some(cursor) = state.next_scan.filter(|_| state.validity == Some(delta.validity)) {
+                tx.execute("INSERT INTO folder_scan(folder_id,after_uid) VALUES(?1,?2)
+                    ON CONFLICT(folder_id) DO UPDATE SET after_uid=excluded.after_uid", params![state.folder_id,cursor])?;
+            } else {
+                tx.execute("DELETE FROM folder_scan WHERE folder_id=?1", [&state.folder_id])?;
             }
             if !delta.headers.is_empty() {
                 let mut indexer = threads::ThreadIndexer::new(&tx)?;
@@ -781,12 +810,16 @@ fn initialize(mut db: Connection) -> Result<Connection> {
              PRAGMA user_version = 7;",
         )?;
     }
-    // Index-only change: keep v7 caches readable by earlier builds. The
+    // Additive changes keep v7 caches readable by earlier builds. The
     // folder prefix also serves badge counts, so retire the narrower index.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS messages_unread_order
              ON messages(folder_id, date DESC, uid DESC) WHERE seen=0;
-         DROP INDEX IF EXISTS messages_folder_unread;",
+         DROP INDEX IF EXISTS messages_folder_unread;
+         CREATE TABLE IF NOT EXISTS folder_scan (
+             folder_id TEXT PRIMARY KEY NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+             after_uid INTEGER NOT NULL
+         );",
     )?;
     tx.commit()?;
     Ok(db)
@@ -796,6 +829,48 @@ fn initialize(mut db: Connection) -> Result<Connection> {
 mod tests {
     use super::*;
     use crate::{AccountConfig, providers::SecurityMode};
+
+    #[tokio::test]
+    async fn old_uid_rotation_advances_only_after_a_successful_commit() {
+        let db = Storage::open(":memory:").await.unwrap();
+        db.call(|db| {
+            db.execute_batch("INSERT INTO accounts VALUES ('a','','');
+                INSERT INTO folders(id,account_id,display_name,remote_name,uid_validity,last_synced_uid)
+                VALUES ('in','a','','INBOX',7,12001);
+                WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<12001)
+                INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred)
+                SELECT 'in',i,i,'','','',0,0 FROM n;")?;
+            Ok(())
+        }).await.unwrap();
+        let delta = || FolderDelta {
+            validity: 7,
+            high_uid: 12001,
+            headers: vec![],
+            flags: vec![],
+            removed: vec![],
+        };
+        let first = db.folder_state("a", "in").await.unwrap();
+        assert_eq!(first.uids.len(), 10000);
+        assert_eq!(&first.uids[1999..2001], &[2000, 4002]);
+        let stale = db.folder_state("a", "in").await.unwrap();
+        assert_eq!(stale.uids, first.uids);
+        db.apply_delta(first, delta()).await.unwrap();
+        let mut conflict = delta();
+        conflict.removed.push(1);
+        assert!(matches!(
+            db.apply_delta(stale, conflict).await,
+            Err(StorageError::Stale)
+        ));
+        let second = db.folder_state("a", "in").await.unwrap();
+        assert_eq!(&second.uids[..2], &[2001, 2002]);
+        assert!(second.uids.windows(2).all(|w| w[0] < w[1]));
+        db.apply_delta(second, delta()).await.unwrap();
+        let third = db.folder_state("a", "in").await.unwrap();
+        assert_eq!(third.uids.len(), 8001);
+        assert_eq!(third.uids[0], 4001);
+        db.apply_delta(third, delta()).await.unwrap();
+        assert_eq!(db.folder_state("a", "in").await.unwrap().uids[0], 1);
+    }
 
     #[tokio::test]
     async fn flag_sync_only_writes_changed_messages() {
@@ -820,6 +895,7 @@ mod tests {
                     validity: 7,
                     high_uid: 3,
                     headers: vec![],
+                    removed: vec![],
                     flags: (1..=3)
                         .map(|uid| MessageFlags {
                             uid,

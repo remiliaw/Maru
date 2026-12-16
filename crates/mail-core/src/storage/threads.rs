@@ -295,6 +295,7 @@ mod tests {
                     high_uid: 6,
                     headers,
                     flags: vec![],
+                    removed: vec![],
                 },
             )
             .await

@@ -32,6 +32,7 @@ pub struct SyncReport {
     pub last_synced_uid: u32,
     pub headers_fetched: usize,
     pub flags_fetched: usize,
+    pub removed_count: usize,
     pub rebuilt: bool,
     pub new_unread: Option<NewUnread>,
 }
@@ -239,6 +240,7 @@ async fn synchronize(
         last_synced_uid: delta.high_uid,
         headers_fetched: delta.headers.len(),
         flags_fetched: delta.flags.len(),
+        removed_count: delta.removed.len(),
         rebuilt: state
             .validity
             .is_some_and(|previous| previous != delta.validity),
@@ -347,7 +349,79 @@ mod tests {
             high_uid,
             headers: uids.iter().copied().map(header).collect(),
             flags: vec![],
+            removed: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn remote_move_and_delete_are_scoped_to_the_original_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("move.sqlite");
+        let db = Storage::open(&path).await.unwrap();
+        for (account, id, name) in [
+            ("account", "in", "INBOX"),
+            ("account", "archive", "Archive"),
+            ("other", "other-in", "INBOX"),
+        ] {
+            db.save_account(account, "local@example.test", account)
+                .await
+                .unwrap();
+            db.save_folder(Folder {
+                id: id.into(),
+                account_id: account.into(),
+                remote_name: name.into(),
+                display_name: name.into(),
+            })
+            .await
+            .unwrap();
+            let state = db.folder_state(account, id).await.unwrap();
+            db.apply_delta(state, batch(7, 100, &[98, 99, 100]))
+                .await
+                .unwrap();
+        }
+        let mut delta = batch(7, 101, &[101]);
+        delta.removed = vec![99, 100];
+        let source = FakeSource {
+            responses: RefCell::new(
+                [Response {
+                    cursor: Some((7, 100)),
+                    cached: vec![98, 99, 100],
+                    delta: Ok(delta),
+                }]
+                .into(),
+            ),
+            body_fetches: Cell::new(0),
+        };
+        let old = db.list("account", "in", "", 0, 1).await.unwrap()[0].id;
+        open_message(&db, &source, old).await.unwrap();
+        let report = synchronize(&db, &source, "in").await.unwrap();
+        assert_eq!(report.removed_count, 2);
+        assert_eq!(db.message_seen("account", old).await.unwrap(), None);
+        let state = db.folder_state("account", "archive").await.unwrap();
+        let mut moved = batch(7, 155, &[155]);
+        moved.headers[0].subject = Some("Subject 100".into());
+        db.apply_delta(state, moved).await.unwrap();
+        let reopened = Storage::open(&path).await.unwrap();
+        assert_eq!(
+            reopened.folder_state("account", "in").await.unwrap().uids,
+            [98, 101]
+        );
+        assert_eq!(
+            reopened
+                .folder_state("account", "archive")
+                .await
+                .unwrap()
+                .uids,
+            [98, 99, 100, 155]
+        );
+        assert_eq!(
+            reopened
+                .folder_state("other", "other-in")
+                .await
+                .unwrap()
+                .uids,
+            [98, 99, 100]
+        );
     }
 
     #[tokio::test]

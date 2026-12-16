@@ -17,7 +17,7 @@ use tokio::{
     net::TcpStream,
     runtime::Builder,
     sync::{mpsc, oneshot},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_native_tls::{TlsConnector, native_tls};
 
@@ -67,6 +67,7 @@ pub(crate) struct FolderDelta {
     pub high_uid: u32,
     pub headers: Vec<ImapHeader>,
     pub flags: Vec<MessageFlags>,
+    pub removed: Vec<u32>,
 }
 
 #[cfg(feature = "mail-services")]
@@ -84,7 +85,10 @@ enum Request {
     #[cfg(feature = "mail-services")]
     Change(String, Vec<u32>, u32, MessageChange, Reply<()>),
     Check(Reply<()>),
-    Folders(Reply<Vec<ImapFolder>>),
+    Folders {
+        interactive: bool,
+        reply: Reply<Vec<ImapFolder>>,
+    },
     SentCopy(String, Vec<u8>, Reply<()>),
     Recent {
         folder: String,
@@ -113,11 +117,12 @@ pub(crate) enum MessageChange {
     Archive { target: String },
 }
 
-/// Handles to a dedicated thread with its own Tokio runtime. The final handle
-/// closes the queue. Each request opens and owns a fresh authenticated session.
+/// One runtime per account. Interactive reads and changes need not wait for
+/// background discovery, flag scans or sent-copy uploads.
 #[derive(Clone)]
 pub struct ImapClient {
     requests: mpsc::Sender<Request>,
+    background: mpsc::Sender<Request>,
     #[cfg(feature = "mail-services")]
     pub(crate) account_id: String,
 }
@@ -170,6 +175,7 @@ impl ImapClient {
             .build()
             .map_err(|_| ServiceError::WorkerUnavailable)?;
         let (requests, receiver) = mpsc::channel(16);
+        let (background, sync) = mpsc::channel(8);
         #[cfg(feature = "mail-services")]
         let client_account_id = account_id.clone();
         let worker = Worker {
@@ -183,10 +189,15 @@ impl ImapClient {
         };
         thread::Builder::new()
             .name("maru-imap".into())
-            .spawn(move || runtime.block_on(worker.run(receiver)))
+            .spawn(move || {
+                runtime.block_on(async {
+                    tokio::join!(biased; worker.run(receiver), worker.run(sync));
+                })
+            })
             .map_err(|_| ServiceError::WorkerUnavailable)?;
         Ok(Self {
             requests,
+            background,
             #[cfg(feature = "mail-services")]
             account_id: client_account_id,
         })
@@ -197,7 +208,20 @@ impl ImapClient {
     }
 
     pub async fn list_folders(&self) -> Result<Vec<ImapFolder>> {
-        self.request(Request::Folders).await
+        self.request(|reply| Request::Folders {
+            interactive: false,
+            reply,
+        })
+        .await
+    }
+
+    #[cfg(feature = "mail-services")]
+    pub(crate) async fn action_folders(&self) -> Result<Vec<ImapFolder>> {
+        self.request(|reply| Request::Folders {
+            interactive: true,
+            reply,
+        })
+        .await
     }
 
     /// Find the server's Sent folder and add the MIME only if its Message-ID
@@ -264,8 +288,18 @@ impl ImapClient {
 
     async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Request) -> Result<T> {
         let (reply, response) = oneshot::channel();
-        self.requests
-            .send(command(reply))
+        let request = command(reply);
+        let queue = match &request {
+            Request::Folders {
+                interactive: false, ..
+            }
+            | Request::SentCopy(..) => &self.background,
+            #[cfg(feature = "mail-services")]
+            Request::Delta { .. } => &self.background,
+            _ => &self.requests,
+        };
+        queue
+            .send(request)
             .await
             .map_err(|_| ServiceError::WorkerUnavailable)?;
         response
@@ -286,9 +320,60 @@ struct Worker {
 
 type TlsSession = Session<tokio_native_tls::TlsStream<TcpStream>>;
 
-// Only for raw reads. Each download owns a fresh session, so cancelling
-// drops the socket and any partial literal. Writes must still finish.
-async fn deliver_raw(mut reply: Reply<Vec<u8>>, download: impl Future<Output = Result<Vec<u8>>>) {
+const IDLE_LIMIT: Duration = Duration::from_secs(45);
+
+/// Take exclusive ownership before awaiting. A cancelled read, failed command
+/// or timeout drops the socket, including any partially received literal.
+struct Idle<S> {
+    session: S,
+    since: Instant,
+}
+
+async fn read_reusing<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send, T>(
+    idle: &mut Option<Idle<Session<S>>>,
+    connect: impl Future<Output = Result<Session<S>>>,
+    deadline: Duration,
+    operation: impl AsyncFn(&mut Session<S>) -> Result<T>,
+) -> Result<T> {
+    timeout(deadline, async {
+        if let Some(mut cached) = idle.take().filter(|c| c.since.elapsed() < IDLE_LIMIT) {
+            // Check for silent disconnects after sleep without adding a
+            // round trip to every click. The probe shares the read deadline.
+            let live = cached.since.elapsed() < Duration::from_secs(5)
+                || matches!(
+                    timeout(
+                        Duration::from_secs(2),
+                        run_tagged(&mut cached.session, "NOOP", |_| {})
+                    )
+                    .await,
+                    Ok(Ok(()))
+                );
+            if live {
+                match operation(&mut cached.session).await {
+                    Ok(value) => {
+                        cached.since = Instant::now();
+                        *idle = Some(cached);
+                        return Ok(value);
+                    }
+                    // Replay a read only once, with a fresh login and the original deadline.
+                    Err(ServiceError::Network(_) | ServiceError::Timeout) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let mut session = connect.await?;
+        let value = operation(&mut session).await?;
+        *idle = Some(Idle {
+            session,
+            since: Instant::now(),
+        });
+        Ok(value)
+    })
+    .await
+    .map_err(|_| ServiceError::Timeout)?
+}
+
+async fn deliver_read<T>(mut reply: Reply<T>, download: impl Future<Output = Result<T>>) {
     tokio::select! {
         biased;
         _ = reply.closed() => {}
@@ -297,18 +382,37 @@ async fn deliver_raw(mut reply: Reply<Vec<u8>>, download: impl Future<Output = R
 }
 
 impl Worker {
-    async fn run(self, mut requests: mpsc::Receiver<Request>) {
-        while let Some(request) = requests.recv().await {
+    async fn run(&self, mut requests: mpsc::Receiver<Request>) {
+        let mut idle: Option<Idle<TlsSession>> = None;
+        let long = self.deadline.max(Duration::from_secs(90));
+        loop {
+            let next = if let Some(cached) = &idle {
+                match timeout_at(cached.since + IDLE_LIMIT, requests.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        if let Some(mut cached) = idle.take() {
+                            let _ =
+                                timeout(Duration::from_millis(500), cached.session.logout()).await;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                requests.recv().await
+            };
+            let Some(request) = next else { break };
             match request {
                 #[cfg(feature = "mail-services")]
                 Request::Change(folder, uids, validity, change, reply) => {
-                    self.handle(reply, async |session| {
+                    idle = None;
+                    self.once(reply, self.deadline, async |session| {
                         change_message(session, &folder, &uids, validity, change).await
                     })
                     .await
                 }
                 Request::Check(reply) => {
-                    self.handle(reply, async |session| {
+                    idle = None;
+                    self.once(reply, self.deadline, async |session| {
                         session
                             .noop()
                             .await
@@ -316,23 +420,22 @@ impl Worker {
                     })
                     .await
                 }
-                Request::Folders(reply) => {
-                    self.handle(reply, async |session| folders(session).await)
-                        .await
+                Request::Folders { reply, .. } => {
+                    self.read(&mut idle, reply, self.deadline, async |session| {
+                        folders(session).await
+                    })
+                    .await
                 }
                 Request::SentCopy(message_id, mime, reply) => {
-                    self.handle_with_deadline(
-                        reply,
-                        self.deadline.max(Duration::from_secs(90)),
-                        async |session| {
-                            let sent = folders(session)
-                                .await?
-                                .into_iter()
-                                .find(|folder| folder.selectable && folder.kind == FolderKind::Sent)
-                                .ok_or(ServiceError::SentFolderUnavailable)?;
-                            append_if_absent(session, &sent.remote_name, &message_id, &mime).await
-                        },
-                    )
+                    idle = None;
+                    self.once(reply, long, async |session| {
+                        let sent = folders(session)
+                            .await?
+                            .into_iter()
+                            .find(|folder| folder.selectable && folder.kind == FolderKind::Sent)
+                            .ok_or(ServiceError::SentFolderUnavailable)?;
+                        append_if_absent(session, &sent.remote_name, &message_id, &mime).await
+                    })
                     .await
                 }
                 Request::Recent {
@@ -340,8 +443,10 @@ impl Worker {
                     limit,
                     reply,
                 } => {
-                    self.handle(reply, async |session| recent(session, &folder, limit).await)
-                        .await
+                    self.read(&mut idle, reply, self.deadline, async |session| {
+                        recent(session, &folder, limit).await
+                    })
+                    .await
                 }
                 Request::Raw {
                     folder,
@@ -349,11 +454,10 @@ impl Worker {
                     validity,
                     reply,
                 } => {
-                    let download = self.execute(
-                        async |session| raw_at(session, &folder, uid, validity).await,
-                        self.deadline.max(Duration::from_secs(90)),
-                    );
-                    deliver_raw(reply, download).await;
+                    self.read(&mut idle, reply, long, async |session| {
+                        raw_at(session, &folder, uid, validity).await
+                    })
+                    .await
                 }
                 #[cfg(feature = "mail-services")]
                 Request::Delta {
@@ -362,7 +466,7 @@ impl Worker {
                     cached,
                     reply,
                 } => {
-                    self.handle(reply, async |session| {
+                    self.read(&mut idle, reply, self.deadline, async |session| {
                         folder_delta(session, &folder, cursor, &cached).await
                     })
                     .await
@@ -371,33 +475,7 @@ impl Worker {
         }
     }
 
-    async fn handle<T>(
-        &self,
-        reply: Reply<T>,
-        operation: impl AsyncFnOnce(&mut TlsSession) -> Result<T>,
-    ) {
-        self.handle_with_deadline(reply, self.deadline, operation)
-            .await;
-    }
-
-    async fn handle_with_deadline<T>(
-        &self,
-        reply: Reply<T>,
-        deadline: Duration,
-        operation: impl AsyncFnOnce(&mut TlsSession) -> Result<T>,
-    ) {
-        if reply.is_closed() {
-            return;
-        }
-        let result = self.execute(operation, deadline).await;
-        let _ = reply.send(result);
-    }
-
-    async fn execute<T>(
-        &self,
-        operation: impl AsyncFnOnce(&mut TlsSession) -> Result<T>,
-        deadline: Duration,
-    ) -> Result<T> {
+    async fn login(&self) -> Result<TlsSession> {
         let secret = self
             .auth
             .secret(
@@ -407,18 +485,48 @@ impl Worker {
                 self.credentials.clone(),
             )
             .await?;
-        let (result, mut session) = timeout(deadline, async {
-            let mut session = timeout(self.deadline, self.connect(&secret))
-                .await
-                .map_err(|_| ServiceError::Timeout)??;
-            let result = operation(&mut session).await?;
-            Ok::<_, ServiceError>((result, session))
+        timeout(self.deadline, self.connect(&secret))
+            .await
+            .map_err(|_| ServiceError::Timeout)?
+    }
+
+    async fn read<T>(
+        &self,
+        idle: &mut Option<Idle<TlsSession>>,
+        reply: Reply<T>,
+        deadline: Duration,
+        operation: impl AsyncFn(&mut TlsSession) -> Result<T>,
+    ) {
+        deliver_read(reply, read_reusing(idle, self.login(), deadline, operation)).await;
+    }
+
+    // Credential checks and writes always use fresh sessions. A failed
+    // STORE, MOVE or APPEND is never automatically replayed here.
+    async fn once<T>(
+        &self,
+        reply: Reply<T>,
+        deadline: Duration,
+        operation: impl AsyncFnOnce(&mut TlsSession) -> Result<T>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let result = timeout(deadline, async {
+            let mut session = self.login().await?;
+            let value = operation(&mut session).await?;
+            Ok((value, session))
         })
         .await
-        .map_err(|_| ServiceError::Timeout)??;
-        // A failed goodbye cannot override a completed, read-only request.
-        let _ = timeout(Duration::from_millis(500), session.logout()).await;
-        Ok(result)
+        .unwrap_or(Err(ServiceError::Timeout));
+        match result {
+            Ok((value, mut session)) => {
+                let _ = reply.send(Ok(value));
+                let _ = timeout(Duration::from_millis(500), session.logout()).await;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
     }
 
     async fn connect(&self, secret: &Secret) -> Result<TlsSession> {
@@ -1097,6 +1205,63 @@ async fn fetch_flag_set<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Se
     .await
 }
 
+/// A missing FLAGS response alone is not evidence of deletion. Ask for
+/// exactly the absent UIDs and require a complete, unambiguous SEARCH reply.
+#[cfg(feature = "mail-services")]
+async fn confirmed_missing<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
+    session: &mut Session<T>,
+    cached: &[u32],
+    flags: &[MessageFlags],
+) -> Result<Vec<u32>> {
+    let mut present: Vec<_> = flags.iter().map(|row| row.uid).collect();
+    present.sort_unstable();
+    if present == cached {
+        return Ok(Vec::new());
+    }
+    let missing: Vec<_> = cached
+        .iter()
+        .copied()
+        .filter(|uid| present.binary_search(uid).is_err())
+        .collect();
+    let mut pending = missing.as_slice();
+    let mut removed = Vec::new();
+    while !pending.is_empty() {
+        let (set, count) = flag_set(pending);
+        let (batch, rest) = pending.split_at(count);
+        let mut found = None;
+        let mut ambiguous = false;
+        let result = run_tagged(session, &format!("UID SEARCH UID {set}"), |response| {
+            if let Response::MailboxData(MailboxDatum::Search(ids)) = response {
+                if found.is_some() || ids.iter().any(|uid| batch.binary_search(uid).is_err()) {
+                    ambiguous = true;
+                } else {
+                    found = Some(ids.clone());
+                }
+            }
+        })
+        .await;
+        // Servers without this search capability can still sync new mail.
+        match result {
+            Err(ServiceError::Rejected) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+            Ok(()) if ambiguous => return Ok(Vec::new()),
+            Ok(()) => {}
+        }
+        let Some(mut found) = found else {
+            return Ok(Vec::new());
+        };
+        found.sort_unstable();
+        removed.extend(
+            batch
+                .iter()
+                .copied()
+                .filter(|uid| found.binary_search(uid).is_err()),
+        );
+        pending = rest;
+    }
+    Ok(removed)
+}
+
 #[cfg(feature = "mail-services")]
 async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     session: &mut Session<T>,
@@ -1121,6 +1286,7 @@ async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send
             high_uid,
             headers,
             flags: vec![],
+            removed: vec![],
         });
     };
     const MAX_HEADERS: usize = 2000;
@@ -1148,6 +1314,10 @@ async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send
         .await?;
     }
     fetch_cached_flags(session, cached, &mut flags).await?;
+    let removed = confirmed_missing(session, cached, &flags).await?;
+    if !removed.is_empty() && examine(session, folder).await?.validity != Some(validity) {
+        return Err(ServiceError::MailboxChanged);
+    }
     let high_uid = last
         .max(target.unwrap_or_default())
         .max(headers.last_key_value().map_or(0, |(&uid, _)| uid));
@@ -1156,6 +1326,7 @@ async fn folder_delta<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send
         high_uid,
         headers: headers.into_values().collect(),
         flags,
+        removed,
     })
 }
 
@@ -1197,6 +1368,9 @@ async fn run_tagged<T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send>(
     }
     Err(ServiceError::Network(ErrorKind::UnexpectedEof))
 }
+
+#[cfg(test)]
+mod session_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1351,7 +1525,7 @@ mod tests {
             assert_eq!(server.read_line(&mut String::new()).await.unwrap(), 0);
         };
         timeout(Duration::from_secs(3), async {
-            tokio::join!(deliver_raw(reply, download), wire);
+            tokio::join!(deliver_read(reply, download), wire);
         })
         .await
         .unwrap();

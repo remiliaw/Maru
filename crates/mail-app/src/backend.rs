@@ -302,6 +302,7 @@ struct Backend {
     opened: Option<OpenedActions>,
     open_task: Option<tokio::task::AbortHandle>,
     syncing: bool,
+    resume_sync: bool,
     sync_task: Option<tokio::task::AbortHandle>,
     sync_generation: u64,
     mutating: bool,
@@ -389,6 +390,7 @@ pub(super) async fn run_with_storage(
         opened: None,
         open_task: None,
         syncing: false,
+        resume_sync: false,
         sync_task: None,
         sync_generation: 0,
         mutating: false,
@@ -700,8 +702,11 @@ impl Backend {
                 self.batch_selection.clear();
                 self.folder = folder;
                 self.offset = 0;
+                if self.syncing {
+                    self.stop_sync_for_switch();
+                }
                 self.refresh_or_status().await;
-                self.start_sync(false);
+                self.start_sync(self.discover_on_poll);
             }
             BackendCommand::Folder(_) => {}
             BackendCommand::Filter(query, unread) => {
@@ -1041,8 +1046,7 @@ impl Backend {
                 }
             }
             Completion::Mutated { id, seen, result } => {
-                self.mutating = false;
-                post(&self.ui, |window| window.set_mutating(false));
+                let refresh = result.is_ok() && seen.is_none();
                 match result {
                     Ok(()) => {
                         if self.selection == Some(id) {
@@ -1056,12 +1060,10 @@ impl Backend {
                             self.status("已删除邮件");
                         }
                         self.refresh_or_status().await;
-                        if seen.is_none() {
-                            self.start_sync(false);
-                        }
                     }
                     Err(error) => self.status(format!("邮件操作失败：{error:#}")),
                 }
+                self.finish_mutation(refresh);
             }
             Completion::Sent(result) => {
                 self.sending = false;
@@ -1226,9 +1228,15 @@ impl Backend {
 
     fn start_sync(&mut self, discover: bool) {
         let Some(active) = &self.active else { return };
-        if self.syncing || self.mutating {
+        if self.mutating {
+            self.resume_sync = true;
+            self.discover_on_poll |= discover;
             return;
         }
+        if self.syncing {
+            return;
+        }
+        self.discover_on_poll |= discover;
         let account = active.config.id.clone();
         let folder = if self.aggregate {
             folder_id(&account, "INBOX")
@@ -1260,13 +1268,18 @@ impl Backend {
                     previous_trash
                 };
                 let inbox = folder_id(&account, "INBOX");
+                // Refresh the selected folder first. Even if it fails, keep
+                // inbox polling and notifications alive.
+                let selected = if folder != inbox {
+                    Some(engine.sync_folder(&folder).await)
+                } else {
+                    None
+                };
                 let report = engine.sync_folder(&inbox).await?;
                 if let Some(new) = report.new_unread {
                     crate::notifications::show(new).await;
                 }
-                if folder != inbox {
-                    engine.sync_folder(&folder).await?;
-                }
+                selected.transpose()?;
                 Ok(trash)
             }
             .await;
@@ -1279,12 +1292,32 @@ impl Backend {
     }
 
     fn stop_sync_for_switch(&mut self) {
+        self.resume_sync = false;
         self.sync_generation = self.sync_generation.wrapping_add(1);
         if let Some(task) = self.sync_task.take() {
             task.abort();
         }
         self.syncing = false;
         post(&self.ui, |window| window.set_syncing(false));
+    }
+
+    // A foreground write invalidates the sync snapshot. Cancel only the
+    // read task and resume from committed cursors after the write completes.
+    fn begin_mutation(&mut self, affects_active: bool) {
+        if self.syncing && affects_active {
+            self.stop_sync_for_switch();
+            self.resume_sync = true;
+        }
+        self.mutating = true;
+        post(&self.ui, |window| window.set_mutating(true));
+    }
+
+    fn finish_mutation(&mut self, refresh: bool) {
+        self.mutating = false;
+        post(&self.ui, |window| window.set_mutating(false));
+        if std::mem::take(&mut self.resume_sync) || refresh {
+            self.start_sync(self.discover_on_poll);
+        }
     }
 
     fn mutate(&mut self, id: i64, seen: Option<bool>) {
@@ -1297,17 +1330,11 @@ impl Backend {
         if self.selection != Some(id) || self.mutating {
             return;
         }
-        if self.syncing
-            && self
-                .active
+        self.begin_mutation(
+            self.active
                 .as_ref()
-                .is_some_and(|active| active.config.id == account)
-        {
-            self.status("同步中。完成后可修改邮件状态。");
-            return;
-        }
-        self.mutating = true;
-        post(&self.ui, |window| window.set_mutating(true));
+                .is_some_and(|active| active.config.id == account),
+        );
         let db = self.db.clone();
         self.tasks.spawn(async move {
             let result = async {

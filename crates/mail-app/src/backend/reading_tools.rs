@@ -295,12 +295,15 @@ impl Backend {
         for (&id, account) in &self.batch_selection {
             accounts.entry(account.clone()).or_default().push(id);
         }
+        let affects_active = self
+            .active
+            .as_ref()
+            .is_some_and(|active| accounts.contains_key(&active.config.id));
         let engines = accounts
             .into_iter()
             .map(|(account, ids)| (self.engine(&account), ids))
             .collect::<Vec<_>>();
-        self.mutating = true;
-        post(&self.ui, |window| window.set_mutating(true));
+        self.begin_mutation(affects_active);
         self.tasks.spawn(async move {
             let mut work = JoinSet::new();
             for (engine, ids) in engines {
@@ -333,8 +336,7 @@ impl Backend {
     }
 
     pub(super) async fn finish_batch(&mut self, result: BatchResult) {
-        self.mutating = false;
-        post(&self.ui, |window| window.set_mutating(false));
+        self.finish_mutation(false);
         for id in &result.applied {
             self.batch_selection.remove(id);
         }

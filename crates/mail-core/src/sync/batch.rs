@@ -109,7 +109,7 @@ impl SyncEngine {
         };
         let target = self
             .imap
-            .list_folders()
+            .action_folders()
             .await?
             .into_iter()
             .find(|folder| folder.selectable && folder.kind == kind)
