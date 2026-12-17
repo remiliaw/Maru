@@ -22,6 +22,8 @@ pub(super) use windows::{compile_test_probe, is_process_alive};
 
 #[cfg(test)]
 pub(super) use integrity::verify_runtime_dir;
+#[cfg(all(test, windows))]
+pub(super) use integrity::{PinnedHelper, verify_runtime_dir_with_policy};
 
 use std::path::Path;
 

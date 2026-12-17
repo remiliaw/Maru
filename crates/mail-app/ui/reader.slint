@@ -79,13 +79,14 @@ export component Reader inherits Rectangle {
                 horizontal-stretch: 1;
                 accessible-label: root.mail.sender;
             }
-            if root.mail.auth-label != "": Caption {
+            if root.mail.auth-label != "" && root.mail.auth-level > 0: Caption {
                 text: root.mail.auth-label;
                 font-weight: 600;
                 vertical-alignment: center;
                 color: root.mail.auth-level >= 3 ? AppStyle.danger
                     : root.mail.auth-level == 2 ? AppStyle.warning
-                    : AppStyle.success;
+                    : root.mail.auth-level == 1 ? AppStyle.success
+                    : AppStyle.secondary-text;
             }
         }
         if root.mail.security-banner != "": Rectangle {

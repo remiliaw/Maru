@@ -3,7 +3,10 @@
 use url::{Host, Url};
 
 use super::{
-    domain::{HomographRisk, analyze_host, canonicalize_host, hosts_match_for_link},
+    domain::{
+        HomographRisk, SuffixKind, analyze_host, canonicalize_host, hosts_match_for_link,
+        parse_domain,
+    },
     sanitize_display_text,
 };
 
@@ -176,7 +179,11 @@ fn extract_claimed_host(display_text: &str) -> Option<String> {
         return Some(canon);
     }
     let tld = canon.rsplit('.').next()?;
-    if canon.starts_with("www.") || KNOWN_TLDS.contains(&tld) {
+    if canon.starts_with("www.")
+        || KNOWN_TLDS.contains(&tld)
+        || parse_domain(&canon)
+            .is_some_and(|d| d.suffix_kind != SuffixKind::Unknown && d.public_suffix.contains('.'))
+    {
         Some(canon)
     } else {
         None
@@ -278,5 +285,50 @@ mod tests {
             cjk.warnings.as_slice(),
             [LinkWarning::PunycodeIdn { .. }]
         ));
+    }
+
+    #[test]
+    fn enforces_psl_and_shared_tenant_isolation_without_false_positives_on_filenames() {
+        for normal_text in ["README.md", "main.rs", "archive.zip"] {
+            let normal = analyze_link(
+                &Url::parse("https://docs.bank.co.at/guide").unwrap(),
+                Some(normal_text),
+            )
+            .unwrap();
+            assert_eq!(normal.risk, LinkRisk::Normal, "{normal_text}");
+            assert!(normal.warnings.is_empty(), "{normal_text}");
+        }
+
+        let co_at_ok = analyze_link(
+            &Url::parse("https://docs.bank.co.at/help").unwrap(),
+            Some("https://bank.co.at"),
+        )
+        .unwrap();
+        assert_eq!(co_at_ok.risk, LinkRisk::Normal);
+
+        let shared_ok = analyze_link(
+            &Url::parse("https://docs.alice.github.io/manual").unwrap(),
+            Some("https://alice.github.io"),
+        )
+        .unwrap();
+        assert_eq!(shared_ok.risk, LinkRisk::Normal);
+
+        for (actual, claimed) in [
+            ("https://evil.co.at/login", "https://bank.co.at"),
+            ("https://evil.co.at/login", "bank.co.at/login"),
+            ("https://bob.github.io/login", "https://alice.github.io"),
+            ("https://evil.github.io/phish", "https://github.io"),
+            ("https://evil.s3.amazonaws.com/x", "https://amazonaws.com"),
+            ("https://www.co.at/x", "https://co.at"),
+        ] {
+            let res = analyze_link(&Url::parse(actual).unwrap(), Some(claimed)).unwrap();
+            assert_eq!(res.risk, LinkRisk::High, "{claimed} -> {actual}");
+            assert!(
+                res.warnings
+                    .iter()
+                    .any(|w| matches!(w, LinkWarning::TextDomainMismatch { .. })),
+                "{claimed} -> {actual}"
+            );
+        }
     }
 }

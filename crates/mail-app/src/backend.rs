@@ -2577,4 +2577,201 @@ mod tests {
         assert!(draft == expected);
         assert!(!draft.update_form(form));
     }
+
+    #[test]
+    fn s8_reading_security_hides_badge_without_alignment_evidence() {
+        use mail_core::security::{
+            AuthMechanism, AuthMethodResult, AuthStatus, AuthTrace, TraceHeader,
+        };
+        let sender = SenderAssessment::assess(Some("User"), Some("user@example.com"), None);
+        let boundary = TrustBoundary::for_domains(&["google.com"]);
+
+        let missing_domain = AuthTrace {
+            headers: vec![
+                TraceHeader::AuthenticationResults {
+                    authserv_id: "mx.google.com".into(),
+                    entries: vec![
+                        AuthMethodResult {
+                            mechanism: AuthMechanism::Spf,
+                            status: AuthStatus::Pass,
+                            domain: None,
+                            has_conflicting_fields: false,
+                        },
+                        AuthMethodResult {
+                            mechanism: AuthMechanism::Dkim,
+                            status: AuthStatus::Pass,
+                            domain: None,
+                            has_conflicting_fields: false,
+                        },
+                    ],
+                },
+                TraceHeader::Received {
+                    from: Some("mail.example.com".into()),
+                    by: Some("mx.google.com".into()),
+                },
+            ],
+        };
+        let unverified =
+            evaluate_authentication(Some(&missing_domain), &boundary, Some("user@example.com"));
+        let (label, level, _, _) = build_reading_security(&sender, &unverified, false);
+        assert_eq!(level, 0);
+        assert_eq!(label, "");
+
+        let complete = AuthTrace {
+            headers: vec![
+                TraceHeader::AuthenticationResults {
+                    authserv_id: "mx.google.com".into(),
+                    entries: vec![
+                        AuthMethodResult {
+                            mechanism: AuthMechanism::Spf,
+                            status: AuthStatus::Pass,
+                            domain: Some("example.com".into()),
+                            has_conflicting_fields: false,
+                        },
+                        AuthMethodResult {
+                            mechanism: AuthMechanism::Dkim,
+                            status: AuthStatus::Pass,
+                            domain: Some("example.com".into()),
+                            has_conflicting_fields: false,
+                        },
+                        AuthMethodResult {
+                            mechanism: AuthMechanism::Dmarc,
+                            status: AuthStatus::Pass,
+                            domain: Some("example.com".into()),
+                            has_conflicting_fields: false,
+                        },
+                    ],
+                },
+                TraceHeader::Received {
+                    from: Some("mail.example.com".into()),
+                    by: Some("mx.google.com".into()),
+                },
+            ],
+        };
+        let verified =
+            evaluate_authentication(Some(&complete), &boundary, Some("user@example.com"));
+        let (label_ok, level_ok, _, _) = build_reading_security(&sender, &verified, false);
+        assert_eq!(level_ok, 1);
+        assert_eq!(label_ok, "域名认证通过（SPF/DKIM/DMARC）");
+    }
+
+    #[test]
+    fn s8_1_reading_security_rejects_separate_psl_orgs_and_isolates_accounts() {
+        use mail_core::{
+            ServerConfig, TlsMode,
+            security::{AuthMechanism, AuthMethodResult, AuthStatus, AuthTrace, TraceHeader},
+        };
+
+        let boundary = TrustBoundary::for_domains(&["google.com"]);
+        let make_trace = |dom: &str, dmarc_status: Option<AuthStatus>| AuthTrace {
+            headers: vec![
+                TraceHeader::AuthenticationResults {
+                    authserv_id: "mx.google.com".into(),
+                    entries: {
+                        let mut v = vec![
+                            AuthMethodResult {
+                                mechanism: AuthMechanism::Spf,
+                                status: AuthStatus::Pass,
+                                domain: Some(dom.into()),
+                                has_conflicting_fields: false,
+                            },
+                            AuthMethodResult {
+                                mechanism: AuthMechanism::Dkim,
+                                status: AuthStatus::Pass,
+                                domain: Some(dom.into()),
+                                has_conflicting_fields: false,
+                            },
+                        ];
+                        if let Some(st) = dmarc_status {
+                            v.push(AuthMethodResult {
+                                mechanism: AuthMechanism::Dmarc,
+                                status: st,
+                                domain: Some(dom.into()),
+                                has_conflicting_fields: false,
+                            });
+                        }
+                        v
+                    },
+                },
+                TraceHeader::Received {
+                    from: Some(dom.into()),
+                    by: Some("mx.google.com".into()),
+                },
+            ],
+        };
+
+        let victim_sender = SenderAssessment::assess(Some("Victim"), Some("v@bank.co.at"), None);
+        let sep_co_at = evaluate_authentication(
+            Some(&make_trace("attacker.co.at", None)),
+            &boundary,
+            Some("v@bank.co.at"),
+        );
+        let (lbl, lvl, _, _) = build_reading_security(&victim_sender, &sep_co_at, false);
+        assert_eq!(lvl, 0);
+        assert_eq!(lbl, "");
+
+        let aligned_co_at = evaluate_authentication(
+            Some(&make_trace("bank.co.at", Some(AuthStatus::Pass))),
+            &boundary,
+            Some("v@mail.bank.co.at"),
+        );
+        let (lbl_ok, lvl_ok, _, _) = build_reading_security(&victim_sender, &aligned_co_at, false);
+        assert_eq!(lvl_ok, 1);
+        assert_eq!(lbl_ok, "域名认证通过（SPF/DKIM/DMARC）");
+
+        let tenant_sender =
+            SenderAssessment::assess(Some("Tenant"), Some("u@alice.github.io"), None);
+        let sep_tenant = evaluate_authentication(
+            Some(&make_trace("bob.github.io", None)),
+            &boundary,
+            Some("u@alice.github.io"),
+        );
+        let (lbl_t, lvl_t, _, _) = build_reading_security(&tenant_sender, &sep_tenant, false);
+        assert_eq!(lvl_t, 0);
+        assert_eq!(lbl_t, "");
+
+        let dmarc_fail = evaluate_authentication(
+            Some(&make_trace("bank.co.at", Some(AuthStatus::Fail))),
+            &boundary,
+            Some("v@bank.co.at"),
+        );
+        let (lbl_f, lvl_f, banner_f, high_f) =
+            build_reading_security(&victim_sender, &dmarc_fail, false);
+        assert_eq!(lvl_f, 3);
+        assert_eq!(lbl_f, "域名认证未通过（DMARC）");
+        assert!(banner_f.contains("DMARC"));
+        assert!(high_f);
+
+        let qq_cfg = AccountConfig {
+            id: "qq-acc".into(),
+            display_name: "QQ".into(),
+            email: "u@qq.com".into(),
+            imap: ServerConfig {
+                host: "imap.qq.com".into(),
+                port: 993,
+                username: "u@qq.com".into(),
+                tls: TlsMode::Tls,
+            },
+            smtp: ServerConfig {
+                host: "smtp.qq.com".into(),
+                port: 465,
+                username: "u@qq.com".into(),
+                tls: TlsMode::Tls,
+            },
+            provider_id: Some("qq".into()),
+            imap_security: TlsMode::Tls,
+            smtp_security: TlsMode::Tls,
+            requires_imap_id: false,
+            smtp_auto_saves_sent: false,
+            disable_sent_copy: false,
+        };
+        let qq_boundary = TrustBoundary::from_account(&qq_cfg);
+        let google_trace = make_trace("bank.co.at", Some(AuthStatus::Pass));
+        let cross_acc =
+            evaluate_authentication(Some(&google_trace), &qq_boundary, Some("v@bank.co.at"));
+        let (lbl_cross, lvl_cross, _, _) =
+            build_reading_security(&victim_sender, &cross_acc, false);
+        assert_eq!(lvl_cross, 0);
+        assert_eq!(lbl_cross, "");
+    }
 }

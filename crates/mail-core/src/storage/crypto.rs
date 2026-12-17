@@ -19,6 +19,10 @@ pub(crate) const MAGIC: [u8; 4] = *b"ME1\0";
 pub(crate) const NONCE_LEN: usize = 12;
 pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const KEY_LEN: usize = 32;
+pub(crate) const DATABASE_ID_PREFIX: &str = "db2-";
+pub(crate) const KEY_ID_PREFIX: &str = "k2-";
+const RANDOM_ID_BYTES: usize = 16;
+const RANDOM_ID_HEX_LEN: usize = 32;
 const KEY_SERVICE: &str = "Maru.Mail.StorageKey";
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -85,23 +89,93 @@ impl Drop for MemoryKeyProvider {
 
 impl KeyProvider for MemoryKeyProvider {
     fn load_key(&self, scope_id: &str) -> Result<Option<DataKey>, KeyError> {
+        validate_key_ref(scope_id)?;
         let guard = self.entries.lock().map_err(|_| KeyError::StorageFailure)?;
         Ok(guard.get(scope_id).copied().map(DataKey::from_bytes))
     }
 
     fn store_key(&self, scope_id: &str, key: &DataKey) -> Result<(), KeyError> {
+        validate_key_ref(scope_id)?;
         let mut guard = self.entries.lock().map_err(|_| KeyError::StorageFailure)?;
         guard.insert(scope_id.to_owned(), *key.as_bytes());
         Ok(())
     }
 
     fn delete_key(&self, scope_id: &str) -> Result<(), KeyError> {
+        validate_key_ref(scope_id)?;
         let mut guard = self.entries.lock().map_err(|_| KeyError::StorageFailure)?;
         if let Some(mut old) = guard.remove(scope_id) {
             old.zeroize();
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+impl MemoryKeyProvider {
+    pub fn key_count(&self) -> usize {
+        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.entries
+            .lock()
+            .map(|g| g.contains_key(id))
+            .unwrap_or(false)
+    }
+}
+
+fn generate_prefixed_hex_id(prefix: &str) -> Result<String, StorageError> {
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; RANDOM_ID_BYTES];
+    getrandom::fill(&mut bytes).map_err(|_| StorageError::CryptoFailed)?;
+    let mut out = String::with_capacity(prefix.len() + RANDOM_ID_HEX_LEN);
+    out.push_str(prefix);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn is_valid_prefixed_hex_id(value: &str, prefix: &str) -> bool {
+    let Some(rest) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.len() == RANDOM_ID_HEX_LEN
+        && rest
+            .as_bytes()
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn generate_database_id() -> Result<String, StorageError> {
+    generate_prefixed_hex_id(DATABASE_ID_PREFIX)
+}
+
+pub(crate) fn generate_key_id() -> Result<String, StorageError> {
+    generate_prefixed_hex_id(KEY_ID_PREFIX)
+}
+
+pub(crate) fn is_valid_database_id(id: &str) -> bool {
+    is_valid_prefixed_hex_id(id, DATABASE_ID_PREFIX)
+}
+
+pub(crate) fn is_valid_key_id(id: &str) -> bool {
+    is_valid_prefixed_hex_id(id, KEY_ID_PREFIX)
+}
+
+pub(crate) fn validate_key_ref(key_ref: &str) -> Result<(), KeyError> {
+    if key_ref.trim().is_empty()
+        || key_ref.len() > 128
+        || key_ref.chars().any(char::is_control)
+        || key_ref.contains(':')
+    {
+        return Err(KeyError::Invalid);
+    }
+    if key_ref.starts_with(KEY_ID_PREFIX) && !is_valid_key_id(key_ref) {
+        return Err(KeyError::Invalid);
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -113,10 +187,12 @@ mod platform_keyring {
     use super::*;
 
     fn entry(scope_id: &str) -> Result<keyring::Entry, KeyError> {
-        if scope_id.trim().is_empty() || scope_id.chars().any(char::is_control) {
-            return Err(KeyError::Invalid);
-        }
-        let user = format!("db-v1:{scope_id}");
+        validate_key_ref(scope_id)?;
+        let user = if scope_id.starts_with(KEY_ID_PREFIX) {
+            format!("db-v2:{scope_id}")
+        } else {
+            format!("db-v1:{scope_id}")
+        };
         keyring::Entry::new(KEY_SERVICE, &user).map_err(map_error)
     }
 
@@ -861,6 +937,10 @@ pub(crate) fn desktop_value_aad(key: &str) -> String {
     format!("v1|desktop_values|value|{key}")
 }
 
+pub(crate) fn key_check_v2_aad(database_id: &str, key_id: &str) -> String {
+    format!("v2|storage_meta|key_check|{database_id}|{key_id}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,5 +989,17 @@ mod tests {
         assert!(provider.load_key(&s2).unwrap().is_none());
         provider.delete_key(&s1).unwrap();
         assert!(provider.load_key(&s1).unwrap().is_none());
+
+        let db_id = generate_database_id().unwrap();
+        let key_id = generate_key_id().unwrap();
+        assert!(is_valid_database_id(&db_id));
+        assert!(is_valid_key_id(&key_id));
+        assert!(!is_valid_database_id("db2-SHORT"));
+        assert!(!is_valid_key_id("k2-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"));
+        assert_eq!(validate_key_ref("k2-bad"), Err(KeyError::Invalid));
+        assert_eq!(validate_key_ref("db-v2:evil"), Err(KeyError::Invalid));
+        assert_eq!(validate_key_ref("   "), Err(KeyError::Invalid));
+        provider.store_key(&key_id, &key).unwrap();
+        assert!(provider.contains_key(&key_id));
     }
 }

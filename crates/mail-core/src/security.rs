@@ -10,8 +10,9 @@ pub use auth::{
     TraceHeader, TrustBoundary, evaluate_authentication, extract_auth_trace,
 };
 pub use domain::{
-    DomainAnalysis, HomographRisk, analyze_host, canonicalize_host, decode_punycode_label,
-    domain_matches_suffix, hosts_match_for_link, registrable_domain,
+    DomainAnalysis, HomographRisk, ParsedDomain, SuffixKind, analyze_host, canonicalize_host,
+    decode_punycode_label, domain_matches_suffix, hosts_match_for_link, organizational_domain,
+    parse_domain, registrable_domain, same_organizational_domain,
 };
 pub use links::{LinkAnalysis, LinkRisk, LinkWarning, analyze_link};
 pub use sender::{ReplyMismatchKind, SenderAssessment, SenderWarning};

@@ -793,7 +793,7 @@ impl SandboxedProcess {
             true
         };
         if verify {
-            super::integrity::verify_runtime_dir(exe_dir)?;
+            super::integrity::verify_runtime_dir(exe_dir, path)?;
         }
         let app_sid = ensure_appcontainer_sid()?;
         prepare_runtime_acl(path, exe_dir, &app_sid)?;

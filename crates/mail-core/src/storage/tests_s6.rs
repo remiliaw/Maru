@@ -350,6 +350,23 @@ async fn missing_or_wrong_key_refuses_to_open_without_overwriting_db() {
     db.checkpoint_truncate().await.unwrap();
     drop(db);
 
+    // Wait briefly if the async SQLite worker thread is still releasing the file handle on Windows,
+    // then snapshot bytes and read `key_id` read-only.
+    let key_id: String = {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let raw: Vec<u8> = conn
+            .query_row(
+                "SELECT value FROM storage_meta WHERE key='key_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        String::from_utf8(raw).unwrap()
+    };
     let before = std::fs::read(&db_path).unwrap();
 
     // Missing key
@@ -362,9 +379,8 @@ async fn missing_or_wrong_key_refuses_to_open_without_overwriting_db() {
 
     // Wrong key
     let wrong_keys = Arc::new(MemoryKeyProvider::default());
-    let scope = scope_id_for_path(&db_path).unwrap();
     wrong_keys
-        .store_key(&scope, &crypto::DataKey::generate().unwrap())
+        .store_key(&key_id, &crypto::DataKey::generate().unwrap())
         .unwrap();
     assert!(matches!(
         Storage::open_with_key_provider(&db_path, wrong_keys).await,
@@ -484,22 +500,37 @@ async fn migrates_legacy_v7_plaintext_db_atomically_and_wipes_old_pages() {
         assert_eq!(ver, 7);
     }
 
-    // Successful migration to v8.
+    // Successful migration to v9.
     let keys = Arc::new(MemoryKeyProvider::default());
     let db = Storage::open_with_key_provider(&db_path, keys.clone())
         .await
         .unwrap();
-    let (ver, secure_delete, temp_store): (i64, i64, i64) = db
+    let (ver, secure_delete, temp_store, db_id, key_id): (i64, i64, i64, String, String) = db
         .call(|conn| {
+            let db_id: Vec<u8> = conn.query_row(
+                "SELECT value FROM storage_meta WHERE key='database_id'",
+                [],
+                |r| r.get(0),
+            )?;
+            let key_id: Vec<u8> = conn.query_row(
+                "SELECT value FROM storage_meta WHERE key='key_id'",
+                [],
+                |r| r.get(0),
+            )?;
             Ok((
                 conn.query_row("PRAGMA user_version", [], |r| r.get(0))?,
                 conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?,
                 conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?,
+                String::from_utf8(db_id).unwrap(),
+                String::from_utf8(key_id).unwrap(),
             ))
         })
         .await
         .unwrap();
-    assert_eq!(ver, 8);
+    assert_eq!(ver, 9);
+    assert!(crypto::is_valid_database_id(&db_id));
+    assert!(crypto::is_valid_key_id(&key_id));
+    assert!(keys.contains_key(&key_id));
     assert_eq!(secure_delete, 1);
     assert_eq!(temp_store, 2);
 

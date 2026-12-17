@@ -1,7 +1,7 @@
 //! Sender display-name spoofing, BiDi sanitization, and Reply-To mismatch verification.
 
 use super::{
-    domain::{HomographRisk, analyze_host, canonicalize_host, registrable_domain},
+    domain::{HomographRisk, analyze_host, canonicalize_host, organizational_domain, parse_domain},
     sanitize_display_text, sanitize_email_address,
 };
 
@@ -123,10 +123,20 @@ impl SenderAssessment {
                     .and_then(|(_, dom)| dom.as_deref())
                     .unwrap_or_default();
 
-                if !from_dom.is_empty()
-                    && !reply_dom.is_empty()
-                    && registrable_domain(from_dom) == registrable_domain(reply_dom)
-                {
+                let same_org = match (
+                    organizational_domain(from_dom),
+                    organizational_domain(reply_dom),
+                ) {
+                    (Some(from_org), Some(reply_org)) => from_org == reply_org,
+                    (None, None) => {
+                        !from_dom.is_empty()
+                            && from_dom == reply_dom
+                            && canonicalize_host(from_dom).is_some_and(|(_, is_ip)| !is_ip)
+                            && !parse_domain(from_dom).is_some_and(|p| p.is_public_suffix())
+                    }
+                    _ => false,
+                };
+                if same_org {
                     reply_mismatch = ReplyMismatchKind::SameDomainDifferentAddress;
                     warnings.push(SenderWarning::ReplyToDifferentAddress {
                         reply_address: reply.clone(),
@@ -391,5 +401,45 @@ mod tests {
         assert!(homograph.is_high_risk());
         assert_eq!(homograph.ascii_domain.as_deref(), Some("xn--pple-43d.com"));
         assert!(homograph.header_line.contains("xn--pple-43d.com"));
+    }
+
+    #[test]
+    fn isolates_public_suffix_and_shared_hosting_reply_to_domains() {
+        let co_at_cross = SenderAssessment::assess(
+            Some("Bank"),
+            Some("support@bank.co.at"),
+            Some("collect@attacker.co.at"),
+        );
+        assert_eq!(co_at_cross.reply_mismatch, ReplyMismatchKind::CrossDomain);
+        assert!(co_at_cross.is_high_risk());
+
+        let co_at_same_org = SenderAssessment::assess(
+            Some("Bank"),
+            Some("noreply@bank.co.at"),
+            Some("reply@sub.bank.co.at"),
+        );
+        assert_eq!(
+            co_at_same_org.reply_mismatch,
+            ReplyMismatchKind::SameDomainDifferentAddress
+        );
+        assert!(!co_at_same_org.is_high_risk());
+
+        let shared_cross = SenderAssessment::assess(
+            Some("Tenant"),
+            Some("user@alice.github.io"),
+            Some("user@bob.github.io"),
+        );
+        assert_eq!(shared_cross.reply_mismatch, ReplyMismatchKind::CrossDomain);
+        assert!(shared_cross.is_high_risk());
+
+        let idn_same_org = SenderAssessment::assess(
+            Some("Shop"),
+            Some("noreply@食狮.公司.cn"),
+            Some("reply@mail.xn--85x722f.xn--55qx5d.cn"),
+        );
+        assert_eq!(
+            idn_same_org.reply_mismatch,
+            ReplyMismatchKind::SameDomainDifferentAddress
+        );
     }
 }

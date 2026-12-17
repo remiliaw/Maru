@@ -5,10 +5,13 @@ mod cache;
 mod crypto;
 use crate::imap_client::parts::Section;
 mod delivery;
+mod migrate;
 mod permissions;
 mod profiles;
 #[cfg(test)]
 mod tests_s6;
+#[cfg(test)]
+mod tests_s8;
 mod threads;
 pub use cache::RETENTION_PRESETS;
 pub use crypto::{KeyError, KeyProvider, KeyringKeyProvider, MemoryKeyProvider, scope_id_for_path};
@@ -23,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
@@ -109,9 +112,27 @@ pub enum StorageError {
         "无法解锁本地加密缓存：数据库密钥校验失败或缓存文件已被篡改。原有缓存文件未被覆盖，请先备份或确认后手动移除 mail.sqlite* 文件以安全重置"
     )]
     KeyMismatch,
+    #[error(
+        "本地数据库文件已损坏或不是有效的 Maru 数据库。原有文件未被覆盖，请恢复备份或在确认后手动移除 mail.sqlite* 文件以重置"
+    )]
+    DatabaseCorrupted,
+    #[error(
+        "无法解锁本地加密缓存：数据库身份或加密元数据损坏，拒绝自动初始化。原有文件未被覆盖，请恢复备份或在确认后手动移除 mail.sqlite* 文件以安全重置"
+    )]
+    CorruptedMetadata,
+    #[error(
+        "升级旧版数据库失败：数据表 {table} 中存在单条记录超出安全内存预算（{record_bytes} 字节 > {limit_bytes} 字节），已回滚且未清空原有数据。请备份数据库后清理超大待发送/草稿记录再重试"
+    )]
+    MigrationBudgetExceeded {
+        table: &'static str,
+        record_bytes: u64,
+        limit_bytes: u64,
+    },
     #[error("本地加密缓存解密失败，数据可能已损坏或被篡改")]
     DecryptionFailed,
-    #[error("无法访问系统凭据库以获取本地缓存密钥")]
+    #[error(
+        "系统凭据库当前暂时锁定或无法访问，无法读取或保存数据库密钥。原有缓存文件未被修改或清空，请解锁系统凭据库后重试"
+    )]
     KeyStoreUnavailable,
     #[error("无法设置本地数据目录或数据库文件的安全访问权限")]
     PermissionFailed,
@@ -215,6 +236,7 @@ pub struct CachedMessageSeed {
     pub thread_id: Option<String>,
     pub attachments: Vec<(u32, Option<String>, String, u64)>,
     pub inline_images: Vec<InlineImageSeed>,
+    pub auth_trace: Option<crate::security::AuthTrace>,
 }
 
 pub struct CachedFolder {
@@ -279,10 +301,27 @@ impl Storage {
         path: impl AsRef<Path>,
         keys: Arc<dyn KeyProvider>,
     ) -> Result<Self> {
+        Self::open_internal(path, keys, migrate::MigrationLimits::default()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_with_limits(
+        path: impl AsRef<Path>,
+        keys: Arc<dyn KeyProvider>,
+        limits: migrate::MigrationLimits,
+    ) -> Result<Self> {
+        Self::open_internal(path, keys, limits).await
+    }
+
+    async fn open_internal(
+        path: impl AsRef<Path>,
+        keys: Arc<dyn KeyProvider>,
+        limits: migrate::MigrationLimits,
+    ) -> Result<Self> {
         let path: PathBuf = path.as_ref().into();
         let is_memory = path == Path::new(":memory:");
         let db_path = (!is_memory).then(|| path.clone());
-        let scope_id = scope_id_for_path(&path)?;
+        let legacy_scope_id = scope_id_for_path(&path)?;
         let (jobs, mut receiver) = mpsc::channel::<Job>(32);
         let (ready, initialized) = oneshot::channel();
         thread::Builder::new()
@@ -297,10 +336,15 @@ impl Storage {
                             permissions::harden_private_file(p)?;
                         }
                     }
-                    let db = Connection::open(&path)?;
+                    let db = Connection::open(&path).map_err(map_sqlite_open_error)?;
                     let mut db = initialize(db)?;
-                    let cipher =
-                        unlock_or_migrate(&mut db, keys.as_ref(), &scope_id, db_path.as_deref())?;
+                    let cipher = migrate::unlock_or_migrate(
+                        &mut db,
+                        keys.as_ref(),
+                        &legacy_scope_id,
+                        db_path.as_deref(),
+                        limits,
+                    )?;
                     if let Some(ref p) = db_path {
                         permissions::harden_database_files(p)?;
                     }
@@ -1722,6 +1766,15 @@ impl Storage {
                     params![id, bytes as i64],
                 )?;
             }
+            if let Some(trace) = &seed.auth_trace
+                && let Ok(json) = serde_json::to_string(trace)
+            {
+                let auth_enc = ctx.cipher.encrypt_str(&crypto::auth_aad(id), &json)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO message_auth(message_id, auth_json) VALUES (?1, ?2)",
+                    params![id, auth_enc],
+                )?;
+            }
             tx.commit()?;
             Ok(id)
         })
@@ -1943,22 +1996,57 @@ fn compact_and_harden(db: &Connection, db_path: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn map_sqlite_open_error(err: rusqlite::Error) -> StorageError {
+    match err {
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+            ) =>
+        {
+            StorageError::DatabaseCorrupted
+        }
+        other => StorageError::Sqlite(other),
+    }
+}
+
 fn initialize(mut db: Connection) -> Result<Connection> {
-    db.busy_timeout(Duration::from_secs(5))?;
-    db.pragma_update(None, "cache_size", -4096)?;
-    db.pragma_update(None, "temp_store", "MEMORY")?;
-    db.pragma_update(None, "secure_delete", "ON")?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(map_sqlite_open_error)?;
+    db.pragma_update(None, "cache_size", -4096)
+        .map_err(map_sqlite_open_error)?;
+    db.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(map_sqlite_open_error)?;
+    db.pragma_update(None, "secure_delete", "ON")
+        .map_err(map_sqlite_open_error)?;
+    db.pragma_update(None, "foreign_keys", true)
+        .map_err(map_sqlite_open_error)?;
+    let mode: String = db
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .map_err(map_sqlite_open_error)?;
     if !matches!(mode.as_str(), "wal" | "memory") {
         return Err(StorageError::JournalMode);
     }
-    let current_version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current_version > 8 {
+    let current_version: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(map_sqlite_open_error)?;
+    if !(0..=9).contains(&current_version) {
         return Err(StorageError::Schema(current_version));
     }
-    if current_version == 8 {
+    if matches!(current_version, 8 | 9) {
         return Ok(db);
+    }
+    if current_version == 0 {
+        let existing_tables: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_open_error)?;
+        if existing_tables > 0 {
+            return Err(StorageError::DatabaseCorrupted);
+        }
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
@@ -2033,623 +2121,6 @@ fn initialize(mut db: Connection) -> Result<Connection> {
     cache::initialize(&tx)?;
     tx.commit()?;
     Ok(db)
-}
-
-fn map_key_error_for_load(err: KeyError) -> StorageError {
-    match err {
-        KeyError::Unavailable => StorageError::KeyStoreUnavailable,
-        KeyError::Invalid | KeyError::StorageFailure => StorageError::KeyMismatch,
-    }
-}
-
-fn legacy_str(row: &rusqlite::Row<'_>, idx: usize) -> Result<String> {
-    match row.get_ref(idx)? {
-        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| StorageError::Profile),
-        _ => Err(StorageError::Profile),
-    }
-}
-
-fn legacy_opt_str(row: &rusqlite::Row<'_>, idx: usize) -> Result<Option<String>> {
-    match row.get_ref(idx)? {
-        ValueRef::Null => Ok(None),
-        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => std::str::from_utf8(bytes)
-            .map(|s| Some(s.to_owned()))
-            .map_err(|_| StorageError::Profile),
-        _ => Err(StorageError::Profile),
-    }
-}
-
-fn legacy_bytes(row: &rusqlite::Row<'_>, idx: usize) -> Result<Vec<u8>> {
-    match row.get_ref(idx)? {
-        ValueRef::Blob(bytes) | ValueRef::Text(bytes) => Ok(bytes.to_vec()),
-        _ => Err(StorageError::Profile),
-    }
-}
-
-fn legacy_opt_bytes(row: &rusqlite::Row<'_>, idx: usize) -> Result<Option<Vec<u8>>> {
-    match row.get_ref(idx)? {
-        ValueRef::Null => Ok(None),
-        ValueRef::Blob(bytes) | ValueRef::Text(bytes) => Ok(Some(bytes.to_vec())),
-        _ => Err(StorageError::Profile),
-    }
-}
-
-fn rekey_thread_id(cipher: &crypto::StorageCipher, raw: Option<String>) -> Option<String> {
-    raw.map(|value| {
-        if let Some(rest) = value.strip_prefix("s:") {
-            if rest.is_empty() {
-                "s:".into()
-            } else {
-                format!("s:{}", cipher.blind_index("subject_key", rest))
-            }
-        } else if let Some(rest) = value.strip_prefix("m:") {
-            format!("m:{}", cipher.blind_index("msg_id", rest))
-        } else {
-            value
-        }
-    })
-}
-
-fn unlock_or_migrate(
-    db: &mut Connection,
-    keys: &dyn KeyProvider,
-    scope_id: &str,
-    db_path: Option<&Path>,
-) -> Result<crypto::StorageCipher> {
-    const KEY_CHECK_AAD: &str = "v1|storage_meta|key_check";
-    const KEY_CHECK_MAGIC: &[u8] = b"maru-storage-v1-ok";
-
-    let user_version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let enc_version: Option<Vec<u8>> = db
-        .query_row(
-            "SELECT value FROM storage_meta WHERE key='encryption_version'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    if user_version >= 8 || enc_version.is_some() {
-        let key = keys
-            .load_key(scope_id)
-            .map_err(map_key_error_for_load)?
-            .ok_or(StorageError::MissingKey)?;
-        let cipher = crypto::StorageCipher::new(&key)?;
-        let check_blob: Vec<u8> = db
-            .query_row(
-                "SELECT value FROM storage_meta WHERE key='key_check'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(StorageError::KeyMismatch)?;
-        let plain = cipher
-            .decrypt_bytes(KEY_CHECK_AAD, &check_blob)
-            .map_err(|_| StorageError::KeyMismatch)?;
-        if plain.as_slice() != KEY_CHECK_MAGIC {
-            return Err(StorageError::KeyMismatch);
-        }
-        let trimmed = cache::trim_to_budget(db)?;
-        let pruned = cache::prune_expired_now(db, &cipher)?;
-        if trimmed || pruned > 0 {
-            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        }
-        return Ok(cipher);
-    }
-
-    // Legacy v7 plaintext (or newly created empty v7) database: generate & persist key first,
-    // then atomically encrypt all existing rows in one transaction.
-    let key = crypto::DataKey::generate()?;
-    keys.store_key(scope_id, &key).map_err(|e| match e {
-        KeyError::Unavailable => StorageError::KeyStoreUnavailable,
-        KeyError::Invalid | KeyError::StorageFailure => StorageError::CryptoFailed,
-    })?;
-    let cipher = crypto::StorageCipher::new(&key)?;
-
-    let migrate_res = (|| -> Result<bool> {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut had_legacy = false;
-
-        // 1. accounts
-        let account_rows = {
-            let mut stmt = tx.prepare("SELECT id, email, display_name FROM accounts")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((
-                    legacy_str(row, 0)?,
-                    legacy_str(row, 1)?,
-                    legacy_str(row, 2)?,
-                ));
-            }
-            items
-        };
-        if !account_rows.is_empty() {
-            had_legacy = true;
-            let mut upd =
-                tx.prepare("UPDATE accounts SET email=?2, display_name=?3 WHERE id=?1")?;
-            for (id, email, name) in account_rows {
-                upd.execute(params![
-                    id,
-                    cipher.encrypt_str(&crypto::account_aad("email", &id), &email)?,
-                    cipher.encrypt_str(&crypto::account_aad("display_name", &id), &name)?
-                ])?;
-            }
-        }
-
-        // 2. account_profiles
-        let profile_rows = {
-            let mut stmt = tx.prepare("SELECT account_id, config, oauth FROM account_profiles")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((
-                    legacy_str(row, 0)?,
-                    legacy_str(row, 1)?,
-                    legacy_opt_str(row, 2)?,
-                ));
-            }
-            items
-        };
-        if !profile_rows.is_empty() {
-            had_legacy = true;
-            let mut upd =
-                tx.prepare("UPDATE account_profiles SET config=?2, oauth=?3 WHERE account_id=?1")?;
-            for (id, cfg, oauth) in profile_rows {
-                upd.execute(params![
-                    id,
-                    cipher.encrypt_str(&crypto::profile_aad("config", &id), &cfg)?,
-                    cipher.encrypt_opt_str(&crypto::profile_aad("oauth", &id), oauth.as_deref())?
-                ])?;
-            }
-        }
-
-        // 3. desktop_values
-        let desktop_rows = {
-            let mut stmt = tx.prepare("SELECT key, value FROM desktop_values")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((legacy_str(row, 0)?, legacy_str(row, 1)?));
-            }
-            items
-        };
-        if !desktop_rows.is_empty() {
-            had_legacy = true;
-            let mut upd = tx.prepare("UPDATE desktop_values SET value=?2 WHERE key=?1")?;
-            for (k, v) in desktop_rows {
-                upd.execute(params![
-                    k,
-                    cipher.encrypt_str(&crypto::desktop_value_aad(&k), &v)?
-                ])?;
-            }
-        }
-
-        // 4. messages (batched inside the single atomic transaction to bound migration memory)
-        {
-            let mut last_msg_id = 0i64;
-            let mut msg_select = tx.prepare(
-                "SELECT id, folder_id, uid, subject, sender_name, sender_address,
-                 readable_text, plain_text, html, recipients, reply_address,
-                 message_id_header, references_json, to_addresses, cc_addresses,
-                 message_id, in_reply_to, thread_id, subject_key
-                 FROM messages WHERE id > ?1 ORDER BY id LIMIT 200",
-            )?;
-            let mut msg_upd = tx.prepare(
-                "UPDATE messages SET subject=?2, sender_name=?3, sender_address=?4,
-                 readable_text=?5, plain_text=?6, html=?7, recipients=?8, reply_address=?9,
-                 message_id_header=?10, references_json=?11, to_addresses=?12, cc_addresses=?13,
-                 message_id=?14, in_reply_to=?15, thread_id=?16, subject_key=?17 WHERE id=?1",
-            )?;
-            loop {
-                let msg_rows = {
-                    let mut rows = msg_select.query([last_msg_id])?;
-                    let mut items = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        items.push((
-                            row.get::<_, i64>(0)?,
-                            legacy_str(row, 1)?,
-                            row.get::<_, u32>(2)?,
-                            legacy_str(row, 3)?,
-                            legacy_str(row, 4)?,
-                            legacy_str(row, 5)?,
-                            legacy_opt_str(row, 6)?,
-                            legacy_opt_str(row, 7)?,
-                            legacy_opt_str(row, 8)?,
-                            legacy_str(row, 9)?,
-                            legacy_opt_str(row, 10)?,
-                            legacy_opt_str(row, 11)?,
-                            legacy_opt_str(row, 12)?,
-                            legacy_opt_str(row, 13)?,
-                            legacy_opt_str(row, 14)?,
-                            legacy_opt_str(row, 15)?,
-                            legacy_opt_str(row, 16)?,
-                            legacy_opt_str(row, 17)?,
-                            legacy_opt_str(row, 18)?,
-                        ));
-                    }
-                    items
-                };
-                if msg_rows.is_empty() {
-                    break;
-                }
-                had_legacy = true;
-                for (
-                    id,
-                    folder_id,
-                    uid,
-                    subject,
-                    sender_name,
-                    sender_address,
-                    readable_text,
-                    plain_text,
-                    html,
-                    recipients,
-                    reply_address,
-                    message_id_header,
-                    references_json,
-                    to_addresses,
-                    cc_addresses,
-                    message_id,
-                    in_reply_to,
-                    thread_id,
-                    subject_key,
-                ) in msg_rows
-                {
-                    last_msg_id = id;
-                    let msg_id_hash = message_id
-                        .as_deref()
-                        .map(|v| cipher.blind_index("msg_id", v));
-                    let reply_hash = in_reply_to
-                        .as_deref()
-                        .map(|v| cipher.blind_index("msg_id", v));
-                    let tid_hash = rekey_thread_id(&cipher, thread_id);
-                    let sk_hash = subject_key.map(|s| {
-                        if s.is_empty() {
-                            String::new()
-                        } else {
-                            cipher.blind_index("subject_key", &s)
-                        }
-                    });
-                    msg_upd.execute(params![
-                        id,
-                        cipher.encrypt_str(
-                            &crypto::message_aad("subject", &folder_id, uid),
-                            &subject
-                        )?,
-                        cipher.encrypt_str(
-                            &crypto::message_aad("sender_name", &folder_id, uid),
-                            &sender_name
-                        )?,
-                        cipher.encrypt_str(
-                            &crypto::message_aad("sender_address", &folder_id, uid),
-                            &sender_address
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("readable_text", &folder_id, uid),
-                            readable_text.as_deref()
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("plain_text", &folder_id, uid),
-                            plain_text.as_deref()
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("html", &folder_id, uid),
-                            html.as_deref()
-                        )?,
-                        cipher.encrypt_str(
-                            &crypto::message_aad("recipients", &folder_id, uid),
-                            &recipients
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("reply_address", &folder_id, uid),
-                            reply_address.as_deref()
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("message_id_header", &folder_id, uid),
-                            message_id_header.as_deref()
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("references_json", &folder_id, uid),
-                            references_json.as_deref()
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("to_addresses", &folder_id, uid),
-                            to_addresses.as_deref()
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::message_aad("cc_addresses", &folder_id, uid),
-                            cc_addresses.as_deref()
-                        )?,
-                        msg_id_hash,
-                        reply_hash,
-                        tid_hash,
-                        sk_hash
-                    ])?;
-                }
-            }
-        }
-
-        // 5. thread_aliases
-        let alias_rows = {
-            let mut stmt =
-                tx.prepare("SELECT account_id, message_id, thread_id FROM thread_aliases")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((
-                    legacy_str(row, 0)?,
-                    legacy_str(row, 1)?,
-                    legacy_str(row, 2)?,
-                ));
-            }
-            items
-        };
-        if !alias_rows.is_empty() {
-            had_legacy = true;
-            tx.execute("DELETE FROM thread_aliases", [])?;
-            let mut ins = tx.prepare(
-                "INSERT OR REPLACE INTO thread_aliases(account_id, message_id, thread_id) VALUES (?1, ?2, ?3)",
-            )?;
-            for (account_id, mid, tid) in alias_rows {
-                let mid_hash = cipher.blind_index("msg_id", &mid);
-                let tid_hash = rekey_thread_id(&cipher, Some(tid)).unwrap_or_default();
-                ins.execute(params![account_id, mid_hash, tid_hash])?;
-            }
-        }
-
-        // 6. inline_images (batched inside the single atomic transaction to bound migration memory)
-        {
-            let mut last_img_msg = 0i64;
-            let mut last_img_part = -1i64;
-            let mut img_select = tx.prepare(
-                "SELECT message_id, part, label, rgba, content_id
-                 FROM inline_images
-                 WHERE message_id > ?1 OR (message_id = ?1 AND part > ?2)
-                 ORDER BY message_id, part LIMIT 100",
-            )?;
-            let mut img_upd = tx.prepare(
-                "UPDATE inline_images SET label=?3, rgba=?4, content_id=?5 WHERE message_id=?1 AND part=?2",
-            )?;
-            loop {
-                let img_rows = {
-                    let mut rows = img_select.query(params![last_img_msg, last_img_part])?;
-                    let mut items = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        items.push((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, u32>(1)?,
-                            legacy_str(row, 2)?,
-                            legacy_bytes(row, 3)?,
-                            legacy_opt_str(row, 4)?,
-                        ));
-                    }
-                    items
-                };
-                if img_rows.is_empty() {
-                    break;
-                }
-                had_legacy = true;
-                for (msg_id, part, label, rgba, cid) in img_rows {
-                    last_img_msg = msg_id;
-                    last_img_part = i64::from(part);
-                    img_upd.execute(params![
-                        msg_id,
-                        part,
-                        cipher.encrypt_str(
-                            &crypto::inline_image_aad("label", msg_id, part),
-                            &label
-                        )?,
-                        cipher.encrypt_bytes(
-                            &crypto::inline_image_aad("rgba", msg_id, part),
-                            &rgba
-                        )?,
-                        cipher.encrypt_opt_str(
-                            &crypto::inline_image_aad("content_id", msg_id, part),
-                            cid.as_deref()
-                        )?
-                    ])?;
-                }
-            }
-        }
-
-        // 7. attachments
-        let att_rows = {
-            let mut stmt =
-                tx.prepare("SELECT message_id, content_index, filename FROM attachments")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, u32>(1)?,
-                    legacy_opt_str(row, 2)?,
-                ));
-            }
-            items
-        };
-        if !att_rows.is_empty() {
-            had_legacy = true;
-            let mut upd = tx.prepare(
-                "UPDATE attachments SET filename=?3 WHERE message_id=?1 AND content_index=?2",
-            )?;
-            for (msg_id, idx, filename) in att_rows {
-                upd.execute(params![
-                    msg_id,
-                    idx,
-                    cipher.encrypt_opt_str(
-                        &crypto::attachment_aad("filename", msg_id, idx),
-                        filename.as_deref()
-                    )?
-                ])?;
-            }
-        }
-
-        // 8. message_auth
-        let auth_rows = {
-            let mut stmt = tx.prepare("SELECT message_id, auth_json FROM message_auth")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((row.get::<_, i64>(0)?, legacy_str(row, 1)?));
-            }
-            items
-        };
-        if !auth_rows.is_empty() {
-            had_legacy = true;
-            let mut upd = tx.prepare("UPDATE message_auth SET auth_json=?2 WHERE message_id=?1")?;
-            for (msg_id, json) in auth_rows {
-                upd.execute(params![
-                    msg_id,
-                    cipher.encrypt_str(&crypto::auth_aad(msg_id), &json)?
-                ])?;
-            }
-        }
-
-        // 9. drafts
-        let draft_rows = {
-            let mut stmt = tx.prepare("SELECT account_id, slot, payload FROM drafts")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((
-                    legacy_str(row, 0)?,
-                    row.get::<_, i64>(1)?,
-                    legacy_str(row, 2)?,
-                ));
-            }
-            items
-        };
-        if !draft_rows.is_empty() {
-            had_legacy = true;
-            let mut upd =
-                tx.prepare("UPDATE drafts SET payload=?3 WHERE account_id=?1 AND slot=?2")?;
-            for (account_id, slot, payload) in draft_rows {
-                upd.execute(params![
-                    account_id,
-                    slot,
-                    cipher.encrypt_str(&crypto::draft_aad(&account_id, slot), &payload)?
-                ])?;
-            }
-        }
-
-        // 10. outbox
-        let outbox_rows = {
-            let mut stmt = tx.prepare(
-                "SELECT id, account_id, subject, message_id, reverse_path, recipients, mime, error FROM outbox",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((
-                    row.get::<_, i64>(0)?,
-                    legacy_str(row, 1)?,
-                    legacy_str(row, 2)?,
-                    legacy_str(row, 3)?,
-                    legacy_opt_str(row, 4)?,
-                    legacy_str(row, 5)?,
-                    legacy_opt_bytes(row, 6)?,
-                    legacy_str(row, 7)?,
-                ));
-            }
-            items
-        };
-        if !outbox_rows.is_empty() {
-            had_legacy = true;
-            let mut upd = tx.prepare(
-                "UPDATE outbox SET subject=?2, message_id=?3, message_id_enc=?4, reverse_path=?5,
-                 recipients=?6, mime=?7, error=?8 WHERE id=?1",
-            )?;
-            for (id, account_id, subject, mid, rev, rec, mime, err) in outbox_rows {
-                let mid_key = cipher.blind_index("outbox_mid", &mid);
-                upd.execute(params![
-                    id,
-                    cipher.encrypt_str(
-                        &crypto::outbox_aad("subject", &account_id, &mid_key),
-                        &subject
-                    )?,
-                    mid_key,
-                    cipher.encrypt_str(
-                        &crypto::outbox_aad("message_id", &account_id, &mid_key),
-                        &mid
-                    )?,
-                    cipher.encrypt_opt_str(
-                        &crypto::outbox_aad("reverse_path", &account_id, &mid_key),
-                        rev.as_deref()
-                    )?,
-                    cipher.encrypt_str(
-                        &crypto::outbox_aad("recipients", &account_id, &mid_key),
-                        &rec
-                    )?,
-                    cipher.encrypt_opt_bytes(
-                        &crypto::outbox_aad("mime", &account_id, &mid_key),
-                        mime.as_deref()
-                    )?,
-                    cipher
-                        .encrypt_str(&crypto::outbox_aad("error", &account_id, &mid_key), &err)?
-                ])?;
-            }
-        }
-
-        // 11. known_contacts
-        let contact_rows = {
-            let mut stmt =
-                tx.prepare("SELECT account_id, address, last_seen FROM known_contacts")?;
-            let mut rows = stmt.query([])?;
-            let mut items = Vec::new();
-            while let Some(row) = rows.next()? {
-                items.push((
-                    legacy_str(row, 0)?,
-                    legacy_str(row, 1)?,
-                    row.get::<_, i64>(2)?,
-                ));
-            }
-            items
-        };
-        if !contact_rows.is_empty() {
-            had_legacy = true;
-            tx.execute("DELETE FROM known_contacts", [])?;
-            let mut ins = tx.prepare(
-                "INSERT OR IGNORE INTO known_contacts(account_id, address, last_seen) VALUES (?1, ?2, ?3)",
-            )?;
-            for (account_id, addr, last_seen) in contact_rows {
-                let norm = normalize_contact(&addr).unwrap_or_else(|| addr.to_ascii_lowercase());
-                let token = cipher.blind_index("known_contact", &format!("{account_id}\0{norm}"));
-                ins.execute(params![account_id, token, last_seen])?;
-            }
-        }
-
-        let key_check = cipher.encrypt_bytes(KEY_CHECK_AAD, KEY_CHECK_MAGIC)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO storage_meta(key, value) VALUES ('encryption_version', X'01')",
-            [],
-        )?;
-        tx.execute(
-            "INSERT OR REPLACE INTO storage_meta(key, value) VALUES ('key_check', ?1)",
-            [key_check],
-        )?;
-        tx.pragma_update(None, "user_version", 8)?;
-        tx.commit()?;
-        Ok(had_legacy)
-    })();
-
-    let had_legacy = match migrate_res {
-        Ok(had) => had,
-        Err(err) => {
-            let _ = keys.delete_key(scope_id);
-            return Err(err);
-        }
-    };
-
-    if had_legacy {
-        compact_and_harden(db, db_path)?;
-    }
-    let pruned = cache::prune_expired_now(db, &cipher)?;
-    if pruned > 0 {
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    }
-    Ok(cipher)
 }
 
 #[cfg(test)]

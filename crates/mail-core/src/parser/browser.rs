@@ -732,6 +732,38 @@ mod tests {
     }
 
     #[test]
+    fn preview_read_flags_psl_and_shared_tenant_link_mismatches() {
+        let mail = parse_mail(
+            r#"Content-Type: text/html; charset=utf-8
+
+            <a href="https://evil.co.at/login">bank.co.at/login</a>
+            <a href="https://bob.github.io/auth">https://alice.github.io/auth</a>
+            <a href="https://docs.bank.co.at/help">https://bank.co.at</a>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        let preview = Preview::mail(&mail).unwrap();
+        let reader = Arc::new(());
+        let mut exports = HtmlExports::default();
+        let url = exports
+            .start_with(preview, Arc::downgrade(&reader), pixels)
+            .unwrap();
+        let response = post(&url, "read").unwrap();
+        let (_, json_body) = response.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
+        let links = parsed[1].as_array().unwrap();
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0]["has_mismatch"], true);
+        assert_eq!(links[0]["risk_level"], 2);
+        assert_eq!(links[0]["risk_label"], "域名不符");
+        assert_eq!(links[1]["has_mismatch"], true);
+        assert_eq!(links[1]["risk_level"], 2);
+        assert_eq!(links[1]["risk_label"], "域名不符");
+        assert_eq!(links[2]["has_mismatch"], false);
+        assert_eq!(links[2]["risk_level"], 0);
+    }
+
+    #[test]
     #[ignore = "requires local Node.js and Chrome, uses only synthetic pixels"]
     fn chrome_preview() {
         use std::process::{Command, Stdio};

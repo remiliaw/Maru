@@ -1,5 +1,62 @@
 # Maru 邮箱开发计划
 
+## Goal S8.1 · 公共后缀与域名认证准确性加固（2026-12-17）
+
+- [x] **已确认 P0 问题与独立复现结果**：
+  - **根因**：此前 `crates/mail-core/src/security/domain.rs` 依赖手工维护的 223 项 `PUBLIC_MULTI_LABEL_SUFFIXES` 列表；当遇到未收录的多级公共后缀（如官方 PSL 收录的 `co.at`）时，`organizational_domain` 退回末尾两段截取，将 `bank.co.at` 与 `attacker.co.at` 均误判为 `co.at`，进而使 `evaluate_authentication` 将不同注册主体错判为对齐并返回 `AuthVerdict::Verified`（绿色「域名认证通过」）。
+  - **修复前独立复现**：新增独立回归测试 `security::auth::tests::s8_1_repro_separate_co_at_domains_must_not_align_or_verify` 并先于修复运行，`organizational_domain("bank.co.at")` 实际返回 `Some("co.at")` 触发断言失败，完整复现 `co.at` 误判。
+- [x] **最终公共后缀实现方案、数据来源与更新机制**：
+  - 在 `crates/mail-core/Cargo.toml`（`mail-protocols` 特性下）引入锁定离线依赖 `psl = "=2.1.280"`（`default-features = false`，仅新增 `psl` 与 `psl-types = "=2.0.11"` 共 2 个 `#![no_std]` / `#![forbid(unsafe_code)]` / `MIT/Apache-2.0` crate，零运行时联网、零启动解析线程、零 `deny.toml` 规则放宽）。
+  - **数据来源与更新方式**：基于官方 Mozilla Public Suffix List（`https://publicsuffix.org/list/public_suffix_list.dat`，`psl 2.1.280` 内置 10,603 条 ICANN 与 PRIVATE 规则，由上游 `addr-rs/psl` 在发布期预编译为原生 Rust 静态查找表 `src/list.rs`）；Maru 仅通过受控锁定的 `Cargo.toml` / `Cargo.lock` 补丁更新并经 `cargo audit`、`cargo deny` 与全量回归验收后随版本发布更新，不在构建期或运行期联网拉取可变列表。
+- [x] **公共后缀、共享托管域名与组织域处理规则（`security/domain.rs`）**：
+  - 移除手工列表 `PUBLIC_MULTI_LABEL_SUFFIXES` 与未知后缀末尾两段回退猜测；导出统一结构 `SuffixKind`（`Icann` / `Private` / `Unknown`）、`ParsedDomain`、`parse_domain` 与 `same_organizational_domain`，保持 `organizational_domain`（ASCII 零堆分配快路径）与 `registrable_domain`（仅作显示/启发式回退，严禁用于高信任认证）签名兼容。
+  - 完整支持 ICANN 与 PRIVATE 区域（`github.io`、`pages.dev`、`s3.amazonaws.com`、`blogspot.com`、`vercel.app` 等）、多级/三级及以上公共后缀（`co.at`、`co.uk`、`nsw.edu.au`、`sth.ac.at`）、PSL 通配符规则（`*.ck`、`*.kawasaki.jp`）、PSL 例外规则（`!www.ck`、`!city.kawasaki.jp`）、Unicode 与 Punycode 等价归一化、大小写无关比较及单末尾根域点；拒绝裸公共后缀、未知后缀、`localhost`/`.localhost`、IP 字面量、双尾点、空标签、非法 LDH 字符、无效 Punycode 与 BiDi/控制字符。
+- [x] **发件人身份认证与反钓鱼联动加固（`auth.rs` / `sender.rs` / `links.rs`）**：
+  - `auth.rs`：`evaluate_authentication` 按 `authserv_id` 分组评估可信接收边界内的多条 `Authentication-Results`（严禁跨不同 `authserv_id` 拼接生成 `Verified`，同时跨组保留失败与冲突检测）；`parse_method_segment` 检测单段重复/冲突字段及 DKIM `header.d` 与 `header.i` 组织域不一致（新增 `has_conflicting_fields` 并保持 `#[serde(default)]` 兼容旧缓存）；`dmarc=permerror`/`temperror` 阻断 `Verified`；未知/自定义 ICANN IMAP 服务器的 `TrustBoundary` 收紧为仅精确匹配该主机本身（`trusted_exact_hosts`），IP/`localhost`/未知后缀/PRIVATE 共享平台保持空边界（保守 `Unverified`）；保留 `spf=fail` + 对齐 `dkim=pass` + `dmarc=pass` 正常转发兼容性。
+  - `sender.rs` & `links.rs`：保持 `co.at`、共享托管租户在 `Reply-To` 跨域提示、正反钓鱼链接对比及 `browser.rs` 预览风险元数据中的隔离一致性；裸链接文本支持识别多级已知 PSL 后缀同时避免误报 `README.md`/`main.rs` 等文件名。
+- [x] **新增与调整测试及全量验证结果**：
+  - 新增/扩展覆盖 S8.1-E A–E 全部场景：`mail-core` 库测试由 149 项增至 **155 项通过 / 7 忽略**（移除旧手工列表排序测试 1 项，新增 `offline_psl_covers_icann_private_wildcards_exceptions_idn_and_invalid_inputs`、`org_domain_comparison_isolates_public_suffixes_and_shared_tenants`、`s8_1_repro_separate_co_at_domains_must_not_align_or_verify`、`s8_1_auth_matrix_covers_psl_idn_conflicts_and_multi_authserv_isolation`、`isolates_public_suffix_and_shared_hosting_reply_to_domains`、`enforces_psl_and_shared_tenant_isolation_without_false_positives_on_filenames`、`preview_read_flags_psl_and_shared_tenant_link_mismatches` 共 7 项，并收紧 2 处自定义 IMAP 边界断言；`storage::tests_s8` 10/10 继续通过）；`mail-app` 测试由 21 项增至 **22 项通过 / 3 忽略**（新增 `s8_1_reading_security_rejects_separate_psl_orgs_and_isolates_accounts`，并扩展 `integration_tests.rs` `verify_s8_auth_badge_desktop` 实测 Slint `AppWindow` 认证徽章、切信防残留及 Gmail/QQ 跨账号边界隔离）。全工作区共 **177 项通过 / 0 失败 / 11 忽略**。
+  - 全量检查全部通过：`cargo fmt --all -- --check`、`cargo check -p mail-core --no-default-features --features mail-protocols --locked`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace --locked`、`cargo audit`（0 漏洞）、`cargo deny --locked check`（`advisories ok, bans ok, licenses ok, sources ok`）、`scripts/security-release-check.ps1`（9/9 `PASS`）、`real_ultralight_sandboxed_rendering_and_reuse`（Job 峰值提交 **34.62 MiB**）及 `chrome_preview`（Chrome + Node.js，5.82 s）。
+- [x] **性能与体积影响**：
+  - Windows Release 主程序 `mail-app.exe` 体积由 `21,108,736` 字节（**20.13 MiB**）变为 `21,855,232` 字节（**20.84 MiB**，净增 `+746,496` 字节 / `+0.71 MiB`）。
+  - `./crates/mail-app/ultralight/measure-reader.ps1 -Rounds 1`（778 次采样）：双进程工作集合计峰值 **78.92 MiB**（主进程峰值 **36.73 MiB**、私有内存峰值 **18.39 MiB**、辅助进程峰值 **44.00 MiB**），空闲均值 **32.04 MiB**，切信中位 **154 ms** / P95 **288 ms**，严格低于 100 MB 红线且切信无性能退化。
+
+### S8.1 安全边界与后续遗留事项
+
+- [x] **离线认证边界已核对**。Maru 依据账号可信接收边界内的 `Authentication-Results` 和内置公共后缀列表（`psl = "=2.1.280"`）判断域名对齐，不联网查询 DNS 记录或 DKIM 公钥。未知顶级域按 `SuffixKind::Unknown` 处理，不授予绿色徽章。绿色「域名认证通过」仅表示现有证据支持域名对齐，不能保证正文、链接或附件安全。
+- [ ] **每次正式发布前检查公共后缀列表的时效性**。对于已知顶级域下尚未收录的多级公共后缀或 PRIVATE 共享托管规则，解析器可能沿用上级后缀，将独立注册域或不同租户误判为同一组织。发布前检查 `psl` 的锁定版本，必要时更新并复测多级后缀、共享租户、通配符和例外规则。
+- [ ] **承接 S8 待办项**：Windows Authenticode 正式代码签名证书、macOS/Linux 跨平台实机编译与原生凭据库/沙箱/来源标记验证仍待对应发布与平台阶段完成。
+
+## Goal S8 · 安全验收缺陷修复与数据可恢复性加固（2026-12-17）
+
+- [x] **S8.1 & S8.2 修复数据库密钥覆盖、备份恢复与 v7/v8→v9 安全兼容升级（P0）**：
+  - **已复现根因**：原 `storage.rs` / `crypto.rs` 使用基于路径派生的 `scope_id_for_path` 作为唯一密钥标识，在同路径新建库时直接覆盖系统凭据库 `db-v1:<scope_id>`，导致移走旧库、同路径建新库再恢复旧库后稳定触发 `StorageError::KeyMismatch`（独立回归 `s8_repro_restore_original_db_after_recreating_at_same_path` 复现确认）；移动/重命名数据库亦无法匹配原密钥。
+  - **最终密钥管理架构（v9 / 加密格式 v2）**：在 `crates/mail-core/src/storage/crypto.rs` 与 `crates/mail-core/src/storage/migrate.rs` 为每个独立数据库通过 `getrandom` 生成不可预测的持久化随机身份 `database_id`（`db2-<32hex>`）与独立 `key_id`（`k2-<32hex>`），在系统凭据库使用严格隔离的 `db-v2:<key_id>` 命名空间（`allocate_unused_key_id` 在写入前验证不存在冲突条目）；`key_check` 通过 `v2|storage_meta|key_check|<database_id>|<key_id>` AAD 强绑定数据库身份，严禁把明文密钥写入 SQLite、日志或磁盘，且**绝不**仅凭不可信磁盘 `storage_meta` 删除或覆盖凭据库已有密钥。
+  - **旧版本升级与异常恢复策略**：S6（v8）加密库在通过原 `db-v1:<scope_id>` 校验解密后，复用原有 256 位主密钥原地升级为 v9（零整库重加密，并保留原 `db-v1:` 密钥以确保升级前 S6 备份仍可恢复）；旧版 v7 明文库在单事务内原子加密升级至 v9 后执行 `VACUUM` + WAL 截断擦除旧页。严格区分 9 类数据库状态（首次创建、v7 明文、S6 v8、v9、损坏库 `DatabaseCorrupted`、损坏元数据 `CorruptedMetadata`、凭据库暂不可用 `KeyStoreUnavailable`、密钥缺失 `MissingKey`、密钥不匹配 `KeyMismatch`、不支持版本 `Schema`）；事务或提交失败仅清理本次分配且尚未提交的 `k2-` 密钥，遇未知表或 `KeyError::Unavailable` 拒绝自动覆盖或重新初始化。
+  - **密钥生命周期**：`clear_local_cache` 保留账号、草稿、发件箱、加密元数据与数据库密钥；`remove_account` 仅擦除目标账号数据并保留其他账号与数据库密钥。
+- [x] **S8.3 修复发件人认证缺失对齐证据误判与界面信任文案（P0）**：
+  - **已复现根因**：原 `security/auth.rs::evaluate_authentication` 在 SPF/DKIM 均通过分支使用 `None => true` 与 `.is_none_or(...)`，在缺失 `From` 域名或缺失 `smtp.mailfrom`/`header.d`/`header.i` 对齐证据时仍返回 `AuthVerdict::Verified`（独立回归 `s8_repro_missing_alignment_evidence_must_be_unverified` 复现确认）。
+  - **保守认证规则与公共后缀完善**：在 `security/domain.rs` 建立有序离线多级公共与共享托管后缀表 `PUBLIC_MULTI_LABEL_SUFFIXES`（223 项，覆盖主要 ccTLD 及 `github.io`/`pages.dev`/`amazonaws.com` 等共享平台）并导出 `organizational_domain`（拒绝裸公共后缀/单标签/IP）；`security/sender.rs` 与 `TrustBoundary::from_account` 同步切换至 `organizational_domain`。`evaluate_authentication` 严格要求在截断外部 `Received` 跳点前观察到可信接收边界跳点（`saw_trusted_receiving_hop`）、有效 `From` 组织域与显式对齐证据；全量扫描边界内多条记录并检测 DMARC/DKIM/SPF 冲突，兼容正常转发（`spf=fail` + 对齐 `dkim=pass` + `dmarc=pass`）与多 DKIM 签名场景；无新增联网或 DNS 查询。
+  - **界面信任文案**：将正面/异常标签调整为「域名认证通过（...）」「域名认证未通过（DMARC/DKIM/SPF）」「发件域名不一致」「身份信息存疑」，`reader.slint` 增加 `auth-level > 0` 守卫确保未核验不展示绿色徽章。
+- [x] **S8.4 数据库迁移内存与资源预算优化（P1）**：
+  - 重构 `migrate.rs` 中全部 11 张表的 v7→v9 迁移路径，彻底消除 `outbox`、`drafts`、`messages`、`inline_images`、`attachments`、`message_auth` 全表 `Vec` 加载；对载荷表采用基于主键/`rowid` 游标分页（`MigrationLimits`: `batch_max_rows=64`、`batch_max_bytes=4 MiB`、`max_record_bytes=64 MiB`），在 SQL 层预检记录字节长度超限后立即返回 `StorageError::MigrationBudgetExceeded` 并完整回滚（零静默丢弃、零数据清空），逐条拉取加密并立即 `zeroize` 释放明文缓冲。
+  - Release 实测迁移含 17 条共 12 MiB 合成 MIME 发件箱（含单封 4 MiB MIME）与 8 条大草稿的 v7 库：耗时 **436.44 ms**，进程工作集净增仅 **+5.20 MiB**，峰值增量 **+5.90 MiB**。
+- [x] **S8.5 完善 Ultralight 辅助程序发布完整性保护（P1）**：
+  - 在 `crates/mail-app/Cargo.toml` 复用已锁定 `sha2 = "=0.11.3"`（Windows `build-dependencies`），于 `build.rs` 在 Release 编译期将 `maru-render.exe` 精确大小与 SHA-256 编译固化进 `mail-app.exe` 只读常量（不依赖同目录明文文本）。
+  - `sandbox/integrity.rs` 在冷启动前通过 `FILE_FLAG_OPEN_REPARSE_POINT` 校验 6 个官方 SDK 文件与 `maru-render.exe`（非目录、非重解析点、PE `MZ` 头、大小边界）；Release 构建强制校验编译固化哈希（`helper_hash_unpinned` / `helper_sha256_mismatch` 严格 fail-closed 并回退原生文本），开发构建在未固定时允许本地调试辅助程序。更新 `ultralight/build.ps1`（新增 `-ExpectedHelperSha256`、`-WriteChecksumReport`）与 `scripts/security-release-check.ps1`（自动将 `maru-render.exe` 哈希传入 Release 编译校验并报告 Authenticode 状态）。
+- [x] **S8.6 & S8.7 全量安全回归与性能复测**：
+  - 核对新增测试：`mail-core` 库测试由 136 项增至 **149 项通过 / 7 忽略**（新增 9 项 `storage::tests_s8`、2 项 `security::auth`、1 项 `security::domain` 等覆盖 S8.6 A/B/C 全部场景，另有 1 项原有子测试拆并覆盖），`mail-app` 由 20 项增至 **21 项通过 / 3 忽略**（新增 `s8_reading_security_hides_badge_without_alignment_evidence`，并扩展 `ultralight.rs` 辅助程序固定/篡改测试与 `integration_tests.rs` 桌面认证徽章校验），全工作区共 **170 项通过 / 0 失败 / 11 忽略**。
+  - `cargo fmt --all -- --check`、`cargo check -p mail-core --no-default-features --features mail-protocols --locked`、`cargo clippy --workspace -- -D warnings`、`cargo audit`（0 漏洞）、`cargo deny --locked check`、`scripts/security-release-check.ps1`（9/9 `PASS`，Release `mail-app.exe` **20.13 MiB**，PE `Subsystem=2`，已嵌入辅助程序哈希 `187a11e87e65...`）全部通过。
+  - 真实环境测试全部通过：`chrome_preview`（Chrome + Node.js，6.86 s）、`real_ultralight_sandboxed_rendering_and_reuse`（Job 峰值提交 **34.01 MiB**）、`aggregate_reply`、`reader_scroll_loads_only_visible_strips`、`windows_sandbox`（3/3）、`attachments::origin`（NTFS MOTW 3/3）、`mailbox_10000`（首屏中位 **0.883 ms** / 流式 AEAD 搜索 **25.169 ms**）。
+  - `./crates/mail-app/ultralight/measure-reader.ps1 -Rounds 1`（798 次采样）：双进程工作集合计峰值 **79.33 MiB**（S7 基线 78.20 MiB；主进程峰值 **36.45 MiB**、私有内存峰值 **18.05 MiB**、辅助进程峰值 **43.91 MiB**），空闲均值 **32.13 MiB**（S7 基线 31.39 MiB），切信中位 **160 ms** / P95 **336 ms**（S7 基线 154 ms / 301 ms），严格低于 100 MB 红线。
+
+### S8 安全边界、剩余风险与跨平台待验证项
+
+- [ ] **数据库备份恢复前置条件**：新版数据库备份恢复依赖**同一台设备、同一系统用户且操作系统凭据库（Windows Credential Manager / macOS Keychain / Linux Secret Service）中对应 `db-v2:<key_id>`（及升级前 S6 备份所需的 `db-v1:<scope_id>`）密钥未被手动清除**；若系统重装、更换设备或清空凭据库且无原密钥，加密备份不可解密（本阶段未引入跨设备恢复口令或云端密钥托管）。
+- [ ] **Windows 代码签名（Authenticode）边界**：`mail-app.exe` 与 `maru-render.exe` 在 Release 构建期间已实现编译期 SHA-256 固化校验，但当前本地环境无发布者代码签名证书，产物 `Authenticode=NotSigned`。因此本地防篡改前提是受信任分发渠道保障 `mail-app.exe` 未被替换，后续正式签名分发阶段需为两个可执行文件同时签发 Authenticode 签名；运行时冷校验与 `CreateProcessW` 之间仍存在常规本地同权限目录写竞争（TOCTOU）物理边界（在普通用户安装目录不可写或未来配合签名校验时可进一步收窄）。
+- [ ] **发件人认证与公共后缀边界**：离线 `PUBLIC_MULTI_LABEL_SUFFIXES` 覆盖常用公共二级后缀与主流共享托管后缀，冷门小众后缀仍按两段组织域处理；客户端不执行外部 DNS/DKIM 公钥查询，评估结果以账号可信接收边界内 `Authentication-Results` 为准，且绿色「域名认证通过」仅证明发件域名认证链路对齐，**不代表邮件正文、链接或附件绝对安全**。
+- [ ] **跨平台实机验证尚未完成**：macOS（CommonCrypto / Apple Keychain / Seatbelt 渲染沙箱 / `com.apple.quarantine`）与 Linux（OpenSSL / Secret Service / seccomp 或 Landlock / `user.xdg.origin.url`）尚未在实机完成构建、密钥恢复与工作集验证。
+
 ## Goal S7 · 全项目邮件资源消耗预算、依赖供应链审计与发布安全检查（2026-12-17）
 
 - [x] 在 `crates/mail-core/src/parser/budget.rs`（零 `slint` 依赖）建立全链路统一资源消耗预算与 `BudgetReason` / `ImagePixelBudget` / `CssBudget` 模型，消除分散上限与隐蔽无界 DOM/CSS 遍历，并统一接入 `parser.rs`、`parser/{css_urls,media,vector,remote,layout,browser}.rs`、`imap_client/parts.rs` 与 `attachments.rs`：

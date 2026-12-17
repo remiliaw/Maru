@@ -2,9 +2,9 @@
 
 [返回首页](../README.md) · [构建与配置](guide.md) · [开发计划](../PLAN.md)
 
-本文档汇总 Maru 邮箱客户端在 Goal S1–S7 阶段建立的纵深防御体系、统一资源消耗预算、第三方组件清单与发布前安全检查流程。
+本文档汇总 Maru 邮箱客户端在 Goal S1–S8.1 阶段建立的纵深防御体系、数据库密钥与备份恢复机制、基于离线公共后缀列表的发件人认证判定规则、统一资源消耗预算、第三方组件清单与发布前安全检查流程。
 
-## 1. S1–S7 安全架构总览
+## 1. S1–S8.1 安全架构总览
 
 | 阶段 | 安全域 | 核心控制措施 |
 | --- | --- | --- |
@@ -15,6 +15,27 @@
 | **S5** | 反钓鱼与发件人/链接保护 | 主题与显示名 BiDi 控制符净化、显示名冒充邮箱与 `Reply-To` 不一致告警、RFC 3492 Punycode 解码与同形域名检测、基于 `TrustBoundary` 的防伪造 `Authentication-Results` 截断解析、悬停/弹窗链接对比与账号隔离 `known_contacts` 陌生发件人联动。 |
 | **S6** | 本地缓存加密与权限生命周期 | SQLite 应用层 AES-256-GCM 透明加密（Windows CNG / Linux OpenSSL / macOS CommonCrypto），独立随机 96 位 Nonce + 表/列/行级 AAD，HMAC-SHA256 盲索引，256 位随机主密钥按库路径隔离托管于系统凭据库；目录/文件收紧至当前用户与 `SYSTEM`（Unix `0700`/`0600`），启用 `secure_delete` 与内存临时表，支持保留天数与一键安全清缓存。 |
 | **S7** | 资源消耗预算与供应链完整性 | 集中化 8 维邮件处理资源预算（MIME/DOM/CSS/图片像素/SVG/流式大小）与安全纯文本降级提示；`deny.toml` + `cargo-audit` + `cargo-deny` + CI 安全工作流 + 一键发布检查脚本；Ultralight SDK 2.0.0-beta.3 清单与启动前 fail-closed SHA-256 校验。 |
+| **S8** | 数据可恢复性、认证加固与发布完整性 | 数据库身份与路径解耦（随机 `database_id` / `key_id` + `db-v2:` 凭据命名空间）、S6 v8 原地无重加密升级并保留旧备份密钥、游标+字节预算迁移防 OOM、保守的发件人域名对齐与冲突判定、Release 编译期固化 `maru-render.exe` SHA-256。 |
+| **S8.1** | 离线 PSL 与域名认证准确性加固 | 接入完整离线 Mozilla Public Suffix List（`psl = "=2.1.280"`，覆盖 ICANN/PRIVATE/通配符/例外规则与 IDN），消除未知后缀末尾两段回退误判；按 `authserv_id` 分组禁止跨来源拼接 `Verified`，检测单段冲突字段，未知/自定义 ICANN 服务器仅精确匹配主机名。 |
+
+### 1.1 本地数据库加密 v2、备份恢复条件与密钥生命周期
+
+- **独立身份标识（`v9` / 加密格式 `v2`）**：每个新建或迁移后的 SQLite 缓存通过 `getrandom` 生成不可预测的 `database_id`（`db2-<32hex>`）和独立 `key_id`（`k2-<32hex>`），并在系统凭据库使用 `db-v2:<key_id>` 命名空间保存 256 位随机主密钥（与旧版 `db-v1:<scope_id>` 完全隔离）。`storage_meta.key_check` 通过 `v2|storage_meta|key_check|<database_id>|<key_id>` AAD 强绑定两者关联，绝不在数据库文件中存放明文密钥，也不根据不可信磁盘元数据删除或覆盖系统凭据库中的既有密钥。
+- **备份恢复条件与限制**：在**同一台设备、同一操作系统用户、且系统凭据库中保留对应密钥**的前提下，支持原路径恢复、同路径重建新库后恢复旧备份、迁移或重命名数据库目录、以及多数据库共存。S6（`v8`）旧版加密库在验证 `db-v1:<scope_id>` 成功解密后原地升级至 `v9`，复用原 256 位密钥并保留旧 `db-v1:` 条目以保障升级前 S6 备份仍可恢复。**跨设备、重装系统或手动清除系统凭据库后的备份无法解密**（当前未实现导出恢复口令）。
+- **密钥与数据生命周期**：`clear_local_cache`（一键清除缓存）仅清除可重新同步的邮件正文/索引/图片与文件夹缓存，完整保留账号配置、草稿、待发送队列及数据库密钥；`remove_account` 仅级联清理目标账号数据，不影响同库其他账号；凭据库暂不可用（`KeyStoreUnavailable`）、密钥缺失（`MissingKey`）、校验失败（`KeyMismatch`）或损坏（`DatabaseCorrupted` / `CorruptedMetadata`）时一律停止打开并保留原文件，严禁静默清空或重建。
+
+### 1.2 发件人认证评估与状态含义
+
+- **离线分析与能力边界**：Maru 不向外部发起实时 DNS、SPF/DMARC 记录、DKIM 公钥查询或第三方信誉检测，所有认证评估完全在本地离线执行，依据邮件进入账号可信接收边界后由可信服务商写入的 `Authentication-Results`（RFC 8601）与内置静态公共后缀列表进行综合判断。
+- **公共后缀识别方式**：`crates/mail-core/src/security/domain.rs` 集成编译期静态嵌入官方 Mozilla Public Suffix List 数据的 `psl = "=2.1.280"`（`default-features = false`，覆盖 ICANN 与 PRIVATE 区域、多级后缀、通配符 `*`、例外 `!` 规则及 Punycode/Unicode 等价域），拒绝裸公共后缀、IP 字面量、`localhost`、非法标签及未知后缀作为组织域对齐依据（不再使用末尾两段截取回退猜想），并在发送、Reply-To 核验、链接比对和邮件认证中统一隔离共享托管平台（如 `github.io`、`pages.dev`、`s3.amazonaws.com`）的独立租户。
+- **可信 `Authentication-Results` 来源与保守判定原则**：
+  - 仅在账号 `TrustBoundary` 内部、且截断外部 `Received` 跳点前明确存在可信接收边界跳点（`by` 命中 `TrustBoundary`）时，才采纳对应跳点之上的 `Authentication-Results`；自定义/未知 ICANN IMAP 服务器仅精确匹配配置主机名本身（不再放宽到同组织域其他子域），未知后缀、PRIVATE 平台、IP 或 `localhost` 保持空边界。
+  - 边界内多个 `Authentication-Results` 按 `authserv_id` 独立分组评估，禁止跨不同认证服务器拼接生成 `Verified`；缺失 `From` 域名、缺失对齐域名、单段字段重复/冲突（如重复 `header.from` 或 DKIM `header.d` 与 `header.i` 不一致）、DMARC `permerror`/`temperror`、结果冲突或来源不明一律降级为 `Unverified` 或 `Warning`（绝不展示绿色徽章）。
+- **界面状态含义**：
+  - **域名认证通过（...）**（绿色）：同一可信认证源确认 DMARC/DKIM/SPF 与 `From` 组织域对齐通过；**仅表示发件域名认证链路对齐，绝不代表邮件正文内容、外部链接或附件绝对安全**。
+  - **域名认证未通过（DMARC / DKIM / SPF）**（红色）：可信边界报告对应认证明确失败（正常转发导致仅 SPF 失败但对齐 DKIM 与 DMARC 通过时不误报）。
+  - **发件域名不一致**（橙色）：认证域名与邮件 `From` 组织域不匹配。
+  - **身份信息存疑**（橙色）：可信边界内存在相互冲突的认证结果、字段重复冲突或 SPF `softfail`。
 
 ## 2. 统一邮件处理资源消耗预算（`crates/mail-core/src/parser/budget.rs`）
 
@@ -50,6 +71,7 @@ Maru 通过根目录 `Cargo.toml`、`Cargo.lock` 与 `deny.toml` 精确锁定所
 | `keyring` | `=3.6.3` | 操作系统原生凭据库托管账号凭据与数据库主密钥 |
 | `serde_json` | `=1.0.157` | OAuth/草稿/配置/本地预览 JSON 序列化（S7 已从 `1.0.154` 升级至修复 `RUSTSEC-2026-0649/0650/0659` 的补丁版本） |
 | `sha2` | `=0.11.3` | PKCE、SQLite 密钥派生/盲索引与 Ultralight 运行组件 SHA-256 校验 |
+| `psl` / `psl-types` | `=2.1.280` / `=2.0.11` | 离线 Mozilla Public Suffix List（ICANN/PRIVATE/通配符/例外/IDN）静态域名后缀与组织域解析（`default-features = false`） |
 | `Ultralight SDK` | `2.0.0-beta.3` (`windows-x64`) | 独立沙箱进程 `maru-render.exe` 离线 HTML 排版光栅化（受 `manifest.json` 校验） |
 
 ## 4. Ultralight SDK 清单与完整性校验
@@ -62,7 +84,8 @@ Maru 通过根目录 `Cargo.toml`、`Cargo.lock` 与 `deny.toml` 精确锁定所
   # 仅校验已准备好的发布目录
   ./crates/mail-app/ultralight/build.ps1 -VerifyOnly -Output target\release\ultralight
   ```
-- 运行时启动校验：每次冷启动沙箱渲染进程前，[`sandbox/integrity.rs`](../crates/mail-app/src/backend/css_layout/ultralight/sandbox/integrity.rs) 通过 `FILE_FLAG_OPEN_REPARSE_POINT` 拒绝重解析点，核对 6 个官方运行时 DLL 与资源文件的精确大小与 SHA-256（热复用期间不重复计算）；任一校验失败均严格 fail-closed 拒绝启动并回退纯文本阅读提示。
+- 运行时启动校验：每次冷启动沙箱渲染进程前，[`sandbox/integrity.rs`](../crates/mail-app/src/backend/css_layout/ultralight/sandbox/integrity.rs) 通过 `FILE_FLAG_OPEN_REPARSE_POINT` 拒绝重解析点，核对 6 个官方运行时 DLL 与资源文件的精确大小与 SHA-256（热复用期间不重复计算）；同时验证 `maru-render.exe` 为非目录、非重解析点的有效 PE（`MZ` 头与尺寸边界）可执行文件。Release 构建通过 `build.rs` 在编译期将 `maru-render.exe` 的精确大小与 SHA-256 固化入 `mail-app.exe` 只读段（优先读取 `MARU_RENDER_SHA256`/`MARU_RENDER_SIZE` 或 `MARU_RENDER_BIN`，在 `scripts/security-release-check.ps1` 中强制启用 `MARU_REQUIRE_PINNED_HELPER=1`），不依赖同目录可篡改文本清单；任一校验失败（含 Release 未固定哈希）均严格 fail-closed 拒绝启动并回退纯文本阅读提示。开发构建（`debug_assertions`）在未传入固定哈希时允许本地调试辅助程序。
+- 构建审计记录：`build.ps1 -WriteChecksumReport <path>` 可生成包含 SDK 与 `maru-render.exe` 大小/SHA-256 的 JSON 构建审计清单（仅作构建留档，不作为运行时信任根）。
 - 后续升级 SDK 时，须同步更新 `build.ps1`、`CMakeLists.txt`、`manifest.json` 与许可文件，并重新执行沙箱探针与 100 MB 工作集复测。
 
 ## 5. 发布前安全检查流程
@@ -88,6 +111,7 @@ CI 自动化安全工作流位于 [`.github/workflows/security.yml`](../.github/
 
 ## 6. 剩余安全边界与长期维护
 
+- **Windows 发布签名与运行期边界**：`mail-app.exe` 已在 Release 编译期固化 `maru-render.exe` 哈希，但当前构建环境缺少正式发布者 Authenticode 代码签名证书（`Authenticode=NotSigned`），完整分发链路仍需依赖签名证书与安装目录最小权限控制；若同权限恶意进程在校验与进程启动瞬时之间竞争替换二进制，仍属于同权限 TOCTOU 边界。
 - **macOS / Linux 内核沙箱与来源标记**：当前仅在 Windows 11 x64 完成 AppContainer + Job Object + NTFS MOTW + DACL + 工作集压测；非 Windows 平台仍待后续补充 Seatbelt / seccomp 与 `com.apple.quarantine` / `user.xdg.origin.url` 实机验证。
 - **直接依赖维护状态**：`chrono 0.4.45` 存在上游未维护通告（`RUSTSEC-2026-0543`，非安全漏洞，亦为 `async-imap` 与 `i-slint-core` 传递依赖），后续长期演进中可评估替代方案。
 - **持续审计**：每次发布或更新 `Cargo.lock` 后须重新执行 `scripts/security-release-check.ps1`，不得随意引入未经审计的 git/第三方源或大版本升级。

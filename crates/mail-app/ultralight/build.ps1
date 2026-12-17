@@ -1,7 +1,9 @@
 param(
     [string]$Sdk,
     [string]$Output = "$PSScriptRoot\..\..\..\target\release\ultralight",
-    [switch]$VerifyOnly
+    [switch]$VerifyOnly,
+    [string]$ExpectedHelperSha256,
+    [string]$WriteChecksumReport
 )
 $ErrorActionPreference = 'Stop'
 
@@ -28,7 +30,18 @@ function Test-UltralightManifest {
     if (!(Test-Path -LiteralPath $helperPath -PathType Leaf)) {
         throw "Missing Ultralight helper binary: $helperPath"
     }
-    $null = Assert-NoReparsePoint -TargetPath $helperPath
+    $helperItem = Assert-NoReparsePoint -TargetPath $helperPath
+    $helperBytes = [IO.File]::ReadAllBytes($helperPath)
+    if ($helperBytes.Length -lt 64 -or $helperBytes[0] -ne 0x4D -or $helperBytes[1] -ne 0x5A) {
+        throw "Invalid PE header in Ultralight helper binary: $helperPath"
+    }
+    $helperSha256 = (Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (![string]::IsNullOrWhiteSpace($ExpectedHelperSha256)) {
+        $expectedHelper = $ExpectedHelperSha256.Trim().ToLowerInvariant()
+        if ($helperSha256 -ne $expectedHelper) {
+            throw "Ultralight helper SHA-256 mismatch: expected $expectedHelper, got $helperSha256"
+        }
+    }
 
     foreach ($sub in @('assets', 'assets\resources', 'license')) {
         $subPath = Join-Path $resolvedDir $sub
@@ -56,7 +69,25 @@ function Test-UltralightManifest {
             throw "Ultralight SDK SHA-256 mismatch for ${rel}: expected $expectedHash, got $actualHash"
         }
     }
-    Write-Output ("Ultralight {0} ({1}) manifest verified: {2} files ok ({3})" -f $manifest.version, $manifest.platform, $entries.Count, $resolvedDir)
+    if (![string]::IsNullOrWhiteSpace($WriteChecksumReport)) {
+        $report = [ordered]@{
+            note = 'Post-build audit record only; runtime integrity relies on compile-time pinned hash inside mail-app.exe.'
+            generated_utc = (Get-Date).ToUniversalTime().ToString('o')
+            sdk = $manifest.sdk
+            version = $manifest.version
+            platform = $manifest.platform
+            helper = [ordered]@{
+                path = $manifest.helper_binary
+                size = [int64]$helperItem.Length
+                sha256 = $helperSha256
+            }
+            sdk_files = @($manifest.runtime_files | ForEach-Object {
+                [ordered]@{ path = $_.path; size = $_.size; sha256 = $_.sha256 }
+            })
+        }
+        $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $WriteChecksumReport -Encoding UTF8
+    }
+    Write-Output ("Ultralight {0} ({1}) manifest verified: {2} SDK files ok, helper {3} ({4} bytes, sha256={5}) ({6})" -f $manifest.version, $manifest.platform, $entries.Count, $manifest.helper_binary, $helperItem.Length, $helperSha256, $resolvedDir)
 }
 
 if ($VerifyOnly) {

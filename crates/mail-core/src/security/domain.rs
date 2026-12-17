@@ -1,8 +1,56 @@
-//! Domain canonicalization, RFC 3492 Punycode decoding, and IDN homograph checks.
+//! Domain canonicalization, offline Public Suffix List analysis, RFC 3492 Punycode decoding,
+//! and IDN homograph checks.
 
+use psl::{List as PslList, Psl, Type as PslType};
 use url::Host;
 
 use super::is_hidden_or_bidi;
+
+/// Classification of the matched Public Suffix List (PSL) rule for a domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuffixKind {
+    /// Matched a rule in the official ICANN section of the PSL.
+    Icann,
+    /// Matched a rule in the PRIVATE (multi-tenant shared hosting) section of the PSL.
+    Private,
+    /// Did not match any known PSL rule; organizational domain cannot be reliably inferred.
+    Unknown,
+}
+
+/// Structured offline PSL analysis of a canonicalized DNS hostname.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDomain {
+    /// Canonical lowercase ASCII/Punycode hostname without a trailing root dot.
+    pub full_host: String,
+    /// Matched public suffix (or rightmost label when `suffix_kind == SuffixKind::Unknown`).
+    pub public_suffix: String,
+    /// PSL section that matched `public_suffix`.
+    pub suffix_kind: SuffixKind,
+    /// Reliable registrable domain (eTLD+1) when `suffix_kind` is `Icann` or `Private` and
+    /// at least one label precedes `public_suffix`; `None` for bare public suffixes or unknown TLDs.
+    pub registrable_domain: Option<String>,
+    /// Labels to the left of `registrable_domain`, if present.
+    pub subdomain: Option<String>,
+}
+
+impl ParsedDomain {
+    /// Returns `true` when the hostname itself is a bare public suffix (or single-label host)
+    /// and therefore cannot be treated as a registrable organizational domain.
+    pub fn is_public_suffix(&self) -> bool {
+        (self.suffix_kind != SuffixKind::Unknown && self.registrable_domain.is_none())
+            || !self.full_host.contains('.')
+    }
+
+    /// Returns `true` when the matched suffix comes from the PSL PRIVATE section.
+    pub fn is_private_suffix(&self) -> bool {
+        self.suffix_kind == SuffixKind::Private
+    }
+
+    /// Returns the reliable organizational (eTLD+1) domain for security checks, if determinable.
+    pub fn organizational_domain(&self) -> Option<&str> {
+        self.registrable_domain.as_deref()
+    }
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -24,17 +72,62 @@ pub struct DomainAnalysis {
     pub has_embedded_tld_subdomain: bool,
 }
 
-/// Canonicalizes a host name or IP literal via IDNA/WHATWG rules.
+fn strip_single_trailing_dot(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_suffix('.').unwrap_or(trimmed)
+}
+
+fn is_valid_ascii_dns_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn has_invalid_punycode_label(host: &str) -> bool {
+    host.split('.').any(|label| {
+        label
+            .strip_prefix("xn--")
+            .is_some_and(|encoded| decode_punycode_label(encoded).is_none())
+    })
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || (host.len() > ".localhost".len()
+            && host[host.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+}
+
+/// Canonicalizes a host name or IP literal via IDNA/WHATWG rules with strict DNS label validation.
 /// Returns `(canonical_ascii_host, is_ip)`.
 pub fn canonicalize_host(raw: &str) -> Option<(String, bool)> {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.chars().any(is_hidden_or_bidi) {
+    let trimmed = strip_single_trailing_dot(raw);
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed
+            .chars()
+            .any(|c| is_hidden_or_bidi(c) || c.is_whitespace())
+    {
         return None;
     }
     match Host::parse(trimmed).ok()? {
         Host::Domain(domain) => {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            (!domain.is_empty()).then_some((domain, false))
+            let domain = domain.to_ascii_lowercase();
+            if !is_valid_ascii_dns_host(&domain)
+                || domain.parse::<std::net::IpAddr>().is_ok()
+                || has_invalid_punycode_label(&domain)
+            {
+                return None;
+            }
+            Some((domain, false))
         }
         Host::Ipv4(ip) => Some((ip.to_string(), true)),
         Host::Ipv6(ip) => Some((format!("[{ip}]"), true)),
@@ -373,66 +466,130 @@ pub fn analyze_host(canonical_ascii_host: &str, is_ip: bool) -> DomainAnalysis {
     }
 }
 
-const TWO_LABEL_SUFFIXES: &[&str] = &[
-    "ac.uk", "co.uk", "gov.uk", "org.uk", "com.cn", "edu.cn", "gov.cn", "net.cn", "org.cn",
-    "com.hk", "edu.hk", "gov.hk", "org.hk", "com.tw", "edu.tw", "org.tw", "co.jp", "ne.jp",
-    "or.jp", "com.au", "net.au", "org.au", "co.kr", "com.sg", "com.br", "co.in", "co.nz", "com.my",
-    "com.mx", "com.tr",
-];
-
 const EMBEDDED_TLD_MARKERS: &[&str] = &[
     "com", "net", "org", "cn", "gov", "edu", "co", "bank", "uk", "jp", "hk", "tw",
 ];
 
-const SHARED_HOST_SUFFIXES: &[&str] = &[
-    "github.io",
-    "pages.dev",
-    "netlify.app",
-    "vercel.app",
-    "appspot.com",
-    "amazonaws.com",
-    "azurewebsites.net",
-    "workers.dev",
-    "cloudfront.net",
-    "herokuapp.com",
-    "firebaseapp.com",
-    "web.app",
-    "blogspot.com",
-    "wordpress.com",
-];
-
-/// Returns an approximate registrable domain (eTLD+1) using a compact offline suffix table.
-pub fn registrable_domain(host: &str) -> &str {
-    let host = host.trim().trim_end_matches('.');
-    let Some((before_tld, _)) = host.rsplit_once('.') else {
-        return host;
-    };
-    if let Some((prefix, two_label)) = split_last_two_labels(host)
-        && TWO_LABEL_SUFFIXES
-            .iter()
-            .any(|suffix| two_label.eq_ignore_ascii_case(suffix))
-        && !prefix.is_empty()
-    {
-        return prefix.rsplit_once('.').map_or(host, |(_, reg_prefix)| {
-            &host[host.len() - reg_prefix.len() - 1 - two_label.len()..]
-        });
+/// Parses a DNS hostname against the complete offline Mozilla Public Suffix List (ICANN + PRIVATE).
+/// Returns `None` for IP literals, `localhost`, empty hosts, or malformed hostnames.
+pub fn parse_domain(raw: &str) -> Option<ParsedDomain> {
+    let (full_host, is_ip) = canonicalize_host(raw)?;
+    if is_ip || is_localhost_name(&full_host) {
+        return None;
     }
-    before_tld.rsplit_once('.').map_or(host, |(_, second)| {
-        &host[host.len() - (host.len() - before_tld.len()) - second.len()..]
+    let suffix = PslList.suffix(full_host.as_bytes())?;
+    let public_suffix = std::str::from_utf8(suffix.trim().as_bytes())
+        .ok()?
+        .to_owned();
+    let suffix_kind = match suffix.typ() {
+        Some(PslType::Icann) => SuffixKind::Icann,
+        Some(PslType::Private) => SuffixKind::Private,
+        None => SuffixKind::Unknown,
+    };
+    let registrable_domain = if suffix_kind != SuffixKind::Unknown {
+        PslList
+            .domain(full_host.as_bytes())
+            .and_then(|d| std::str::from_utf8(d.trim().as_bytes()).ok())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let subdomain = registrable_domain.as_deref().and_then(|reg| {
+        (full_host.len() > reg.len() + 1)
+            .then(|| full_host[..full_host.len() - reg.len() - 1].to_owned())
+    });
+    Some(ParsedDomain {
+        full_host,
+        public_suffix,
+        suffix_kind,
+        registrable_domain,
+        subdomain,
     })
 }
 
-fn split_last_two_labels(host: &str) -> Option<(&str, &str)> {
-    let (prefix_and_second, _) = host.rsplit_once('.')?;
-    match prefix_and_second.rsplit_once('.') {
-        Some((prefix, _)) => Some((prefix, &host[prefix.len() + 1..])),
-        None => Some(("", host)),
+/// Returns `true` only when both inputs canonicalize to valid domains with a known PSL suffix
+/// (ICANN or PRIVATE) and resolve to the exact same registrable organizational domain (eTLD+1).
+pub fn same_organizational_domain(a: &str, b: &str) -> bool {
+    matches!(
+        (parse_domain(a), parse_domain(b)),
+        (Some(pa), Some(pb))
+            if pa.organizational_domain().is_some()
+                && pa.organizational_domain() == pb.organizational_domain()
+    )
+}
+
+/// Returns the organizational (registrable eTLD+1) domain when `host` is a valid DNS domain
+/// above a known offline PSL suffix (ICANN or PRIVATE). Returns `None` for bare public suffixes,
+/// unknown TLDs, single-label hosts, `localhost`, IP literals, or malformed hostnames.
+pub fn organizational_domain(host: &str) -> Option<&str> {
+    let trimmed = strip_single_trailing_dot(host);
+    if trimmed.is_empty()
+        || trimmed.starts_with('[')
+        || trimmed
+            .chars()
+            .any(|c| is_hidden_or_bidi(c) || c.is_whitespace())
+    {
+        return None;
     }
+
+    if trimmed.is_ascii() {
+        if trimmed.len() > 253 {
+            return None;
+        }
+        let mut lower_buf = [0u8; 253];
+        for (dst, &src) in lower_buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&lower_buf[..trimmed.len()]).ok()?;
+        if is_localhost_name(lower)
+            || !is_valid_ascii_dns_host(lower)
+            || lower.parse::<std::net::IpAddr>().is_ok()
+            || has_invalid_punycode_label(lower)
+        {
+            return None;
+        }
+        let dom = PslList.domain(lower.as_bytes())?;
+        dom.suffix().typ()?;
+        let reg_len = dom.trim().as_bytes().len();
+        return trimmed.get(trimmed.len().checked_sub(reg_len)?..);
+    }
+
+    let parsed = parse_domain(trimmed)?;
+    let reg = parsed.organizational_domain()?;
+    let reg_labels = reg.split('.').count();
+    let mut seen_dots = 0usize;
+    for (idx, b) in trimmed.bytes().enumerate().rev() {
+        if b == b'.' {
+            seen_dots += 1;
+            if seen_dots == reg_labels {
+                return trimmed.get(idx + 1..);
+            }
+        }
+    }
+    (trimmed.split('.').count() == reg_labels).then_some(trimmed)
+}
+
+/// Display/heuristic fallback returning [`organizational_domain`] when known, or the trimmed host
+/// otherwise. Do NOT use this fallback for high-trust authentication or green verification badges;
+/// use [`organizational_domain`] or [`parse_domain`] instead.
+pub fn registrable_domain(host: &str) -> &str {
+    let trimmed = strip_single_trailing_dot(host);
+    organizational_domain(trimmed).unwrap_or(trimmed)
 }
 
 fn inspect_subdomains(ascii_host: &str, labels: &[&str]) -> (bool, bool) {
-    let reg = registrable_domain(ascii_host);
-    let reg_labels = reg.split('.').filter(|l| !l.is_empty()).count();
+    let reg_labels = match parse_domain(ascii_host) {
+        Some(parsed) => {
+            if let Some(reg) = parsed.organizational_domain() {
+                reg.split('.').count()
+            } else if parsed.suffix_kind == SuffixKind::Unknown {
+                2.min(labels.len())
+            } else {
+                labels.len()
+            }
+        }
+        None => labels.len(),
+    };
     let sub_count = labels.len().saturating_sub(reg_labels);
     let sub_labels = &labels[..sub_count];
 
@@ -447,11 +604,23 @@ fn inspect_subdomains(ascii_host: &str, labels: &[&str]) -> (bool, bool) {
 
 /// Checks whether `host` equals `suffix` or is a strict subdomain of `suffix`.
 pub fn domain_matches_suffix(host: &str, suffix: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let suffix = suffix.trim().trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || suffix.is_empty() {
+    let host = strip_single_trailing_dot(host);
+    let suffix = strip_single_trailing_dot(suffix);
+    if host.is_empty()
+        || suffix.is_empty()
+        || host
+            .chars()
+            .any(|c| is_hidden_or_bidi(c) || c.is_whitespace())
+        || suffix
+            .chars()
+            .any(|c| is_hidden_or_bidi(c) || c.is_whitespace())
+        || host.ends_with('.')
+        || suffix.ends_with('.')
+    {
         return false;
     }
+    let host = host.to_ascii_lowercase();
+    let suffix = suffix.to_ascii_lowercase();
     if host == suffix {
         return true;
     }
@@ -460,37 +629,46 @@ pub fn domain_matches_suffix(host: &str, suffix: &str) -> bool {
         && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
-fn is_public_or_shared_host(host: &str) -> bool {
-    !host.contains('.')
-        || TWO_LABEL_SUFFIXES
-            .iter()
-            .any(|suffix| host.eq_ignore_ascii_case(suffix))
-        || SHARED_HOST_SUFFIXES
-            .iter()
-            .any(|suffix| host.eq_ignore_ascii_case(suffix))
-}
-
 /// Evaluates whether a URL/domain displayed as anchor text legitimately matches the actual link target host.
 pub fn hosts_match_for_link(claimed_ascii: &str, actual_ascii: &str) -> bool {
-    let claimed = claimed_ascii
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let actual = actual_ascii
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if claimed.is_empty() || actual.is_empty() {
+    let Some((claimed, claimed_is_ip)) = canonicalize_host(claimed_ascii) else {
         return false;
-    }
+    };
+    let Some((actual, actual_is_ip)) = canonicalize_host(actual_ascii) else {
+        return false;
+    };
     if claimed == actual {
         return true;
     }
-    if actual == format!("www.{claimed}") || claimed == format!("www.{actual}") {
-        return true;
+    if claimed_is_ip || actual_is_ip {
+        return false;
     }
-    if !is_public_or_shared_host(&claimed) && domain_matches_suffix(&actual, &claimed) {
-        return true;
+    let Some(claimed_parsed) = parse_domain(&claimed) else {
+        return false;
+    };
+    let Some(actual_parsed) = parse_domain(&actual) else {
+        return false;
+    };
+    if !claimed.contains('.') || claimed_parsed.is_public_suffix() {
+        return false;
+    }
+
+    let same_registrable_if_known = || {
+        if claimed_parsed.suffix_kind != SuffixKind::Unknown
+            || actual_parsed.suffix_kind != SuffixKind::Unknown
+        {
+            claimed_parsed.organizational_domain().is_some()
+                && claimed_parsed.organizational_domain() == actual_parsed.organizational_domain()
+        } else {
+            true
+        }
+    };
+
+    if actual == format!("www.{claimed}") || claimed == format!("www.{actual}") {
+        return !actual_parsed.is_public_suffix() && same_registrable_if_known();
+    }
+    if domain_matches_suffix(&actual, &claimed) {
+        return !actual_parsed.is_public_suffix() && same_registrable_if_known();
     }
     false
 }
@@ -558,5 +736,266 @@ mod tests {
         assert_eq!(registrable_domain("mail.bbc.co.uk"), "bbc.co.uk");
         assert_eq!(registrable_domain("login.bank.com.cn"), "bank.com.cn");
         assert_eq!(registrable_domain("sub.example.com"), "example.com");
+        assert_eq!(
+            organizational_domain("evil.github.io"),
+            Some("evil.github.io")
+        );
+        assert_eq!(
+            organizational_domain("sub.evil.github.io"),
+            Some("evil.github.io")
+        );
+        assert_eq!(
+            organizational_domain("bucket.s3.amazonaws.com"),
+            Some("bucket.s3.amazonaws.com")
+        );
+        assert_eq!(organizational_domain("co.uk"), None);
+        assert_eq!(organizational_domain("github.io"), None);
+        assert_eq!(organizational_domain("127.0.0.1"), None);
+        assert_eq!(organizational_domain("localhost"), None);
+    }
+
+    #[test]
+    fn offline_psl_covers_icann_private_wildcards_exceptions_idn_and_invalid_inputs() {
+        // 1. Standard TLDs & multi-label ccTLDs.
+        for (host, expected_org, expected_suffix, expected_kind) in [
+            (
+                "www.example.com",
+                Some("example.com"),
+                "com",
+                SuffixKind::Icann,
+            ),
+            (
+                "a.b.bbc.co.uk",
+                Some("bbc.co.uk"),
+                "co.uk",
+                SuffixKind::Icann,
+            ),
+            (
+                "mail.bank.co.at",
+                Some("bank.co.at"),
+                "co.at",
+                SuffixKind::Icann,
+            ),
+            (
+                "login.bank.com.cn",
+                Some("bank.com.cn"),
+                "com.cn",
+                SuffixKind::Icann,
+            ),
+            (
+                "portal.gov.hk",
+                Some("portal.gov.hk"),
+                "gov.hk",
+                SuffixKind::Icann,
+            ),
+            (
+                "shop.example.com.au",
+                Some("example.com.au"),
+                "com.au",
+                SuffixKind::Icann,
+            ),
+            (
+                "mail.example.co.jp",
+                Some("example.co.jp"),
+                "co.jp",
+                SuffixKind::Icann,
+            ),
+            // 3+ label suffixes.
+            (
+                "portal.school.nsw.edu.au",
+                Some("school.nsw.edu.au"),
+                "nsw.edu.au",
+                SuffixKind::Icann,
+            ),
+            (
+                "mail.uni.sth.ac.at",
+                Some("uni.sth.ac.at"),
+                "sth.ac.at",
+                SuffixKind::Icann,
+            ),
+            // PSL wildcard rules (`*.ck`, `*.kawasaki.jp`).
+            (
+                "bar.foo.ck",
+                Some("bar.foo.ck"),
+                "foo.ck",
+                SuffixKind::Icann,
+            ),
+            (
+                "sub.bar.foo.ck",
+                Some("bar.foo.ck"),
+                "foo.ck",
+                SuffixKind::Icann,
+            ),
+            (
+                "dept.city.kawasaki.jp",
+                Some("city.kawasaki.jp"),
+                "kawasaki.jp",
+                SuffixKind::Icann,
+            ),
+            // PSL exception rules (`!www.ck`, `!city.kawasaki.jp`).
+            ("www.ck", Some("www.ck"), "ck", SuffixKind::Icann),
+            ("sub.www.ck", Some("www.ck"), "ck", SuffixKind::Icann),
+            // PRIVATE shared hosting suffixes.
+            (
+                "alice.github.io",
+                Some("alice.github.io"),
+                "github.io",
+                SuffixKind::Private,
+            ),
+            (
+                "docs.alice.github.io",
+                Some("alice.github.io"),
+                "github.io",
+                SuffixKind::Private,
+            ),
+            (
+                "tenant.pages.dev",
+                Some("tenant.pages.dev"),
+                "pages.dev",
+                SuffixKind::Private,
+            ),
+            (
+                "app.blogspot.com",
+                Some("app.blogspot.com"),
+                "blogspot.com",
+                SuffixKind::Private,
+            ),
+            (
+                "bucket.s3.amazonaws.com",
+                Some("bucket.s3.amazonaws.com"),
+                "s3.amazonaws.com",
+                SuffixKind::Private,
+            ),
+            (
+                "site.vercel.app",
+                Some("site.vercel.app"),
+                "vercel.app",
+                SuffixKind::Private,
+            ),
+        ] {
+            let parsed = parse_domain(host).unwrap_or_else(|| panic!("expected parse for {host}"));
+            assert_eq!(parsed.organizational_domain(), expected_org, "{host}");
+            assert_eq!(parsed.public_suffix, expected_suffix, "{host}");
+            assert_eq!(parsed.suffix_kind, expected_kind, "{host}");
+            assert_eq!(organizational_domain(host), expected_org, "{host}");
+        }
+
+        // 2. Bare public suffixes & wildcard public suffixes must NOT yield an organizational domain.
+        for bare in [
+            "com",
+            "co.uk",
+            "co.at",
+            "com.cn",
+            "com.hk",
+            "com.au",
+            "co.jp",
+            "nsw.edu.au",
+            "foo.ck",
+            "foo.kawasaki.jp",
+            "github.io",
+            "pages.dev",
+            "s3.amazonaws.com",
+        ] {
+            let parsed = parse_domain(bare).unwrap_or_else(|| panic!("expected parse for {bare}"));
+            assert!(parsed.is_public_suffix(), "{bare}");
+            assert_eq!(parsed.organizational_domain(), None, "{bare}");
+            assert_eq!(organizational_domain(bare), None, "{bare}");
+        }
+
+        // 3. IDN Unicode vs Punycode equivalence, case insensitivity, single trailing root dot.
+        let unicode_idn = parse_domain("WWW.食狮.公司.CN.").unwrap();
+        let punycode_idn = parse_domain("www.xn--85x722f.xn--55qx5d.cn").unwrap();
+        assert_eq!(unicode_idn.suffix_kind, SuffixKind::Icann);
+        assert_eq!(unicode_idn.public_suffix, "xn--55qx5d.cn");
+        assert_eq!(
+            unicode_idn.organizational_domain(),
+            Some("xn--85x722f.xn--55qx5d.cn")
+        );
+        assert_eq!(unicode_idn, punycode_idn);
+        assert!(same_organizational_domain(
+            "WWW.食狮.公司.CN.",
+            "mail.xn--85x722f.xn--55qx5d.cn"
+        ));
+        assert_eq!(
+            organizational_domain("www.食狮.公司.cn"),
+            Some("食狮.公司.cn")
+        );
+        assert_eq!(
+            organizational_domain("MAIL.BANK.CO.AT."),
+            Some("BANK.CO.AT")
+        );
+
+        // 4. Unknown TLDs: conservative `SuffixKind::Unknown`, no `organizational_domain`,
+        // while `registrable_domain` only acts as a display fallback.
+        let unknown = parse_domain("sub.corp.unknownxyz").unwrap();
+        assert_eq!(unknown.suffix_kind, SuffixKind::Unknown);
+        assert_eq!(unknown.organizational_domain(), None);
+        assert_eq!(organizational_domain("sub.corp.unknownxyz"), None);
+        assert_eq!(
+            registrable_domain("sub.corp.unknownxyz"),
+            "sub.corp.unknownxyz"
+        );
+
+        // 5. Reject IP literals, localhost, empty/malformed/BiDi/double-dot hostnames.
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "localhost",
+            "LOCALHOST.",
+            "sub.localhost",
+            "127.0.0.1",
+            "[::1]",
+            "example.com..",
+            ".example.com",
+            "a..b.com",
+            "-bad.com",
+            "bad-.com",
+            "bad!host.com",
+            "xn--",
+            "bank\u{202e}.com",
+        ] {
+            assert_eq!(
+                organizational_domain(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+            assert!(
+                parse_domain(bad).is_none(),
+                "expected None parse for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn org_domain_comparison_isolates_public_suffixes_and_shared_tenants() {
+        assert!(same_organizational_domain("bank.co.at", "mail.bank.co.at"));
+        assert!(same_organizational_domain(
+            "sub1.bbc.co.uk",
+            "sub2.bbc.co.uk"
+        ));
+        assert!(same_organizational_domain("a.bank.com.cn", "b.bank.com.cn"));
+        assert!(same_organizational_domain(
+            "alice.github.io",
+            "docs.alice.github.io"
+        ));
+
+        assert!(!same_organizational_domain("bank.com", "evil.com"));
+        assert!(!same_organizational_domain("bank.co.uk", "evil.co.uk"));
+        assert!(!same_organizational_domain("bank.co.at", "attacker.co.at"));
+        assert!(!same_organizational_domain("bank.com.cn", "evil.com.cn"));
+        assert!(!same_organizational_domain(
+            "alice.github.io",
+            "bob.github.io"
+        ));
+        assert!(!same_organizational_domain("notbank.com", "bank.com"));
+        assert!(!same_organizational_domain(
+            "bank.com.evil.co.at",
+            "bank.com"
+        ));
+        assert!(!same_organizational_domain(
+            "corp.unknownxyz",
+            "corp.unknownxyz"
+        ));
     }
 }

@@ -61,6 +61,7 @@ jobs:
         run: |
           $m = Get-Content -LiteralPath 'crates/mail-app/ultralight/manifest.json' -Raw | ConvertFrom-Json
           if ($m.version -ne '2.0.0-beta.3') { throw "Unexpected SDK version: $($m.version)" }
+          if ([string]::IsNullOrWhiteSpace($m.helper_binary)) { throw "Missing helper_binary in manifest" }
           foreach ($f in @($m.runtime_files) + @($m.license_files)) {
             if ($f.sha256 -notmatch '^[0-9a-f]{64}$' -or $f.size -le 0) {
               throw "Invalid manifest entry: $($f.path)"

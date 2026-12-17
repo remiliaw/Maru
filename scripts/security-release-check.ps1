@@ -116,9 +116,16 @@ try {
 
     # 6. Ultralight manifest verification
     $verifyScript = Join-Path $RepoRoot 'crates\mail-app\ultralight\build.ps1'
+    $helperPath = Join-Path $UltralightDir 'maru-render.exe'
+    $pinnedHelperSha = $null
+    $pinnedHelperSize = $null
     if (Test-Path -LiteralPath $UltralightDir -PathType Container) {
         Invoke-ExternalCheck -Name 'Ultralight SDK SHA-256 清单校验' -SuccessDetail ("清单校验通过 ({0})" -f $UltralightDir) -Action {
             & $verifyScript -VerifyOnly -Output $UltralightDir
+        }
+        if (Test-Path -LiteralPath $helperPath -PathType Leaf) {
+            $pinnedHelperSha = (Get-FileHash -LiteralPath $helperPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $pinnedHelperSize = [string](Get-Item -LiteralPath $helperPath).Length
         }
     } else {
         Add-CheckResult -Name 'Ultralight SDK SHA-256 清单校验' -Status 'SKIP' -Detail ("目录不存在: {0}" -f $UltralightDir)
@@ -128,7 +135,15 @@ try {
     if ($SkipReleaseBuild) {
         Add-CheckResult -Name 'Release 构建与 PE GUI 子系统检查' -Status 'SKIP' -Detail '已传入 -SkipReleaseBuild'
     } else {
+        $oldSha = $env:MARU_RENDER_SHA256
+        $oldSize = $env:MARU_RENDER_SIZE
+        $oldReq = $env:MARU_REQUIRE_PINNED_HELPER
         try {
+            if ($pinnedHelperSha -and $pinnedHelperSize) {
+                $env:MARU_RENDER_SHA256 = $pinnedHelperSha
+                $env:MARU_RENDER_SIZE = $pinnedHelperSize
+                $env:MARU_REQUIRE_PINNED_HELPER = '1'
+            }
             & cargo build --release --locked -p mail-app
             if ($LASTEXITCODE -ne 0) {
                 Add-CheckResult -Name 'Release 构建与 PE GUI 子系统检查' -Status 'FAIL' -Detail ("cargo build --release 失败，退出码 {0}" -f $LASTEXITCODE)
@@ -156,7 +171,11 @@ try {
                             $subsystem = [BitConverter]::ToUInt16($buf, $peOffset + 24 + 68)
                             if ($subsystem -eq 2) {
                                 $sizeMb = [Math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 2)
-                                Add-CheckResult -Name 'Release 构建与 PE GUI 子系统检查' -Status 'PASS' -Detail ("Subsystem=2 (Windows GUI)，体积 {0} MiB" -f $sizeMb)
+                                $appSha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+                                $sig = Get-AuthenticodeSignature -FilePath $exe -ErrorAction SilentlyContinue
+                                $sigInfo = if ($sig) { $sig.Status.ToString() } else { 'Unknown' }
+                                $pinInfo = if ($pinnedHelperSha) { "已嵌入辅助程序固定哈希 $($pinnedHelperSha.Substring(0, 12))..." } else { '未固定辅助程序哈希' }
+                                Add-CheckResult -Name 'Release 构建与 PE GUI 子系统检查' -Status 'PASS' -Detail ("Subsystem=2 (Windows GUI)，体积 {0} MiB，{1}，Authenticode={2}，SHA256={3}" -f $sizeMb, $pinInfo, $sigInfo, $appSha)
                             } else {
                                 Add-CheckResult -Name 'Release 构建与 PE GUI 子系统检查' -Status 'FAIL' -Detail ("Subsystem={0}，预期为 2 (GUI)" -f $subsystem)
                             }
@@ -166,6 +185,10 @@ try {
             }
         } catch {
             Add-CheckResult -Name 'Release 构建与 PE GUI 子系统检查' -Status 'FAIL' -Detail $_.Exception.Message
+        } finally {
+            $env:MARU_RENDER_SHA256 = $oldSha
+            $env:MARU_RENDER_SIZE = $oldSize
+            $env:MARU_REQUIRE_PINNED_HELPER = $oldReq
         }
     }
 

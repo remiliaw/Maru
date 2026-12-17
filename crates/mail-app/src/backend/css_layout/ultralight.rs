@@ -693,8 +693,9 @@ mod tests {
             .join("release")
             .join("ultralight");
         if release_dir.join("maru-render.exe").is_file() {
+            let release_helper = release_dir.join("maru-render.exe");
             let t0 = Instant::now();
-            sandbox::verify_runtime_dir(&release_dir).unwrap();
+            sandbox::verify_runtime_dir(&release_dir, &release_helper).unwrap();
             println!(
                 "ultralight_integrity_verify_ms={:.2}",
                 t0.elapsed().as_secs_f64() * 1000.0
@@ -719,7 +720,64 @@ mod tests {
                 }
                 std::fs::copy(&src, &dst).unwrap();
             }
-            sandbox::verify_runtime_dir(copy_dir.path()).unwrap();
+            let copy_helper = copy_dir.path().join("maru-render.exe");
+            sandbox::verify_runtime_dir(copy_dir.path(), &copy_helper).unwrap();
+
+            // Helper SHA-256 pinning policy checks (Release fail-closed vs Dev mode vs tamper).
+            let helper_bytes = std::fs::read(&copy_helper).unwrap();
+            let helper_sha = mail_core::security::sha256_hex(
+                &mail_core::security::sha256_reader(std::io::Cursor::new(&helper_bytes)).unwrap(),
+            );
+            let helper_sha_static: &'static str = Box::leak(helper_sha.into_boxed_str());
+            let pin = sandbox::PinnedHelper {
+                size: helper_bytes.len() as u64,
+                sha256: helper_sha_static,
+            };
+            sandbox::verify_runtime_dir_with_policy(copy_dir.path(), &copy_helper, Some(pin), true)
+                .unwrap();
+            assert!(matches!(
+                sandbox::verify_runtime_dir_with_policy(copy_dir.path(), &copy_helper, None, true),
+                Err(sandbox::SpawnError::IntegrityFailed("helper_hash_unpinned"))
+            ));
+            sandbox::verify_runtime_dir_with_policy(copy_dir.path(), &copy_helper, None, false)
+                .unwrap();
+
+            // Flip 1 byte in maru-render.exe -> must fail closed when pinned.
+            let mut tampered_helper = helper_bytes.clone();
+            let last_h = tampered_helper.len() - 1;
+            tampered_helper[last_h] ^= 0x5A;
+            std::fs::write(&copy_helper, &tampered_helper).unwrap();
+            assert!(matches!(
+                sandbox::verify_runtime_dir_with_policy(
+                    copy_dir.path(),
+                    &copy_helper,
+                    Some(pin),
+                    true,
+                ),
+                Err(sandbox::SpawnError::IntegrityFailed(
+                    "helper_sha256_mismatch"
+                ))
+            ));
+
+            // Non-PE helper -> must fail closed even in dev mode.
+            std::fs::write(&copy_helper, vec![0x00u8; 128]).unwrap();
+            assert!(matches!(
+                sandbox::verify_runtime_dir_with_policy(copy_dir.path(), &copy_helper, None, false,),
+                Err(sandbox::SpawnError::IntegrityFailed("helper_invalid_pe"))
+            ));
+
+            // Missing helper -> must fail closed.
+            std::fs::remove_file(&copy_helper).unwrap();
+            assert!(matches!(
+                sandbox::verify_runtime_dir_with_policy(
+                    copy_dir.path(),
+                    &copy_helper,
+                    Some(pin),
+                    true,
+                ),
+                Err(sandbox::SpawnError::IntegrityFailed("helper_open"))
+            ));
+            std::fs::write(&copy_helper, &helper_bytes).unwrap();
 
             // Flip 1 byte in AppCore.dll -> must fail closed before spawning any process.
             let tampered_dll = copy_dir.path().join("AppCore.dll");
@@ -727,18 +785,20 @@ mod tests {
             bytes[0] ^= 0xFF;
             std::fs::write(&tampered_dll, &bytes).unwrap();
             assert!(matches!(
-                sandbox::verify_runtime_dir(copy_dir.path()),
+                sandbox::verify_runtime_dir(copy_dir.path(), &copy_helper),
                 Err(sandbox::SpawnError::IntegrityFailed("sha256_mismatch"))
             ));
             let mut tamper_cache = None;
-            let tamper_res = render(
-                &mut tamper_cache,
-                &copy_dir.path().join("maru-render.exe"),
-                &req,
-                &active,
-            );
+            let tamper_res = render(&mut tamper_cache, &copy_helper, &req, &active);
             assert_eq!(tamper_res.err(), Some(RenderFailure::IntegrityFailed));
             assert!(tamper_cache.is_none());
+
+            // Missing SDK DLL -> must fail closed.
+            std::fs::remove_file(&tampered_dll).unwrap();
+            assert!(matches!(
+                sandbox::verify_runtime_dir(copy_dir.path(), &copy_helper),
+                Err(sandbox::SpawnError::IntegrityFailed("file_open"))
+            ));
         }
     }
 }

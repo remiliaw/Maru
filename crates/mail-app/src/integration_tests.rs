@@ -75,7 +75,7 @@ fn seed_accounts(runtime: &tokio::runtime::Runtime, db: &Storage, a: &str, b: &s
                 smtp: server,
                 imap_security: TlsMode::Tls,
                 smtp_security: TlsMode::Tls,
-                provider_id: None,
+                provider_id: Some(if id == a { "gmail" } else { "qq" }.into()),
                 requires_imap_id: false,
                 smtp_auto_saves_sent: true,
                 disable_sent_copy: false,
@@ -542,6 +542,7 @@ fn aggregate_reply_and_cross_account_sender_via_window_callbacks() {
         .unwrap();
     assert!(regular.contains("existing"));
     verify_s5_antiphishing_desktop(&window, &runtime, &db_handle, &events, &a, &b);
+    verify_s8_auth_badge_desktop(&window, &runtime, &db_handle, &events, &a, &b);
     verify_s7_budget_degradation_desktop(&window, &runtime, &db_handle, &events, &a);
     verify_s6_cache_privacy_desktop(&window, &runtime, &db_handle, &events, &path, &a, &b);
     window.hide().unwrap();
@@ -906,4 +907,218 @@ fn verify_s7_budget_degradation_desktop(
             .contains("已自动降级为安全纯文本阅读")
     );
     assert_eq!(window.get_css_height(), 0.);
+}
+
+fn verify_s8_auth_badge_desktop(
+    window: &AppWindow,
+    runtime: &tokio::runtime::Runtime,
+    db: &Storage,
+    events: &std_channel::Receiver<UiEvent>,
+    a: &str,
+    b: &str,
+) {
+    let seed_with_raw = |folder_id: String,
+                         uid: u32,
+                         date: i64,
+                         subject: &str,
+                         sender_name: &str,
+                         sender_address: &str,
+                         raw_mime: &[u8]| {
+        let parsed = mail_core::parser::parse_mail(raw_mime).unwrap();
+        assert!(parsed.auth_trace.is_some());
+        runtime.block_on(async {
+            db.seed_cached_message(CachedMessageSeed {
+                folder_id,
+                uid,
+                date,
+                subject: subject.into(),
+                sender_name: sender_name.into(),
+                sender_address: sender_address.into(),
+                readable_text: Some(parsed.readable_text),
+                auth_trace: parsed.auth_trace,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        })
+    };
+
+    let missing_align_id = runtime
+        .block_on(db.seed_cached_message(CachedMessageSeed {
+            folder_id: format!("{a}|INBOX"),
+            uid: 104,
+            date: 450,
+            subject: "缺失对齐证据认证检查".into(),
+            sender_name: "AuthCheck".into(),
+            sender_address: "user@example.test".into(),
+            readable_text: Some("Auth check body".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+
+    let co_at_verified_id = seed_with_raw(
+        format!("{a}|INBOX"),
+        105,
+        460,
+        "可信 co.at 认证检查",
+        "Bank",
+        "security@mail.bank.co.at",
+        concat!(
+            "Authentication-Results: mx.google.com; spf=pass smtp.mailfrom=bank.co.at; dkim=pass header.d=bank.co.at; dmarc=pass header.from=bank.co.at\r\n",
+            "Received: from mail.bank.co.at (mail.bank.co.at [198.51.100.10])\r\n",
+            "        by mx.google.com with ESMTPS id edge1.google.com;\r\n",
+            "        Wed, 16 Dec 2026 10:00:00 +0000\r\n",
+            "From: Bank <security@mail.bank.co.at>\r\n",
+            "Subject: 可信 co.at 认证检查\r\n\r\nVerified co.at body",
+        )
+        .as_bytes(),
+    );
+
+    let co_at_separate_id = seed_with_raw(
+        format!("{a}|INBOX"),
+        106,
+        470,
+        "独立 co.at 组织不对齐检查",
+        "VictimBank",
+        "victim@bank.co.at",
+        concat!(
+            "Authentication-Results: mx.google.com; spf=pass smtp.mailfrom=attacker.co.at; dkim=pass header.d=attacker.co.at\r\n",
+            "Received: from attacker.co.at (attacker.co.at [198.51.100.11])\r\n",
+            "        by mx.google.com with ESMTPS id edge2.google.com;\r\n",
+            "        Wed, 16 Dec 2026 10:00:00 +0000\r\n",
+            "From: VictimBank <victim@bank.co.at>\r\n",
+            "Subject: 独立 co.at 组织不对齐检查\r\n\r\nSeparate co.at body",
+        )
+        .as_bytes(),
+    );
+
+    let dmarc_fail_id = seed_with_raw(
+        format!("{a}|INBOX"),
+        107,
+        480,
+        "DMARC 失败风险提示检查",
+        "Bank",
+        "alert@bank.co.at",
+        concat!(
+            "Authentication-Results: mx.google.com; dmarc=fail header.from=bank.co.at; spf=fail smtp.mailfrom=evil.example\r\n",
+            "Received: from evil.example (evil.example [198.51.100.12])\r\n",
+            "        by mx.google.com with ESMTPS id edge3.google.com;\r\n",
+            "        Wed, 16 Dec 2026 10:00:00 +0000\r\n",
+            "From: Bank <alert@bank.co.at>\r\n",
+            "Subject: DMARC 失败风险提示检查\r\n\r\nDMARC fail body",
+        )
+        .as_bytes(),
+    );
+
+    let b_cross_boundary_id = seed_with_raw(
+        format!("{b}|INBOX"),
+        108,
+        490,
+        "跨账号信任边界隔离检查",
+        "Bank",
+        "security@bank.co.at",
+        concat!(
+            "Authentication-Results: mx.google.com; spf=pass smtp.mailfrom=bank.co.at; dkim=pass header.d=bank.co.at; dmarc=pass header.from=bank.co.at\r\n",
+            "Received: from mail.bank.co.at (mail.bank.co.at [198.51.100.13])\r\n",
+            "        by mx.google.com with ESMTPS id edge4.google.com;\r\n",
+            "        Wed, 16 Dec 2026 10:00:00 +0000\r\n",
+            "From: Bank <security@bank.co.at>\r\n",
+            "Subject: 跨账号信任边界隔离检查\r\n\r\nCross account boundary body",
+        )
+        .as_bytes(),
+    );
+
+    window.invoke_filter_mail("".into(), false);
+    wait_for(events, "filter s8 auth check messages", || {
+        window
+            .get_messages()
+            .iter()
+            .any(|row| row.id == dmarc_fail_id.to_string().as_str())
+    });
+
+    // 1. Missing alignment evidence -> no badge.
+    window.invoke_select_mail(missing_align_id.to_string().into());
+    wait_for(events, "open s8 auth check message", || {
+        window.get_reading().id == missing_align_id.to_string().as_str()
+            && !window.get_loading()
+            && !window.get_reading().text.is_empty()
+    });
+    assert_eq!(window.get_reading().auth_level, 0);
+    assert_eq!(window.get_reading().auth_label, "");
+
+    // 2. Trusted aligned co.at -> green verified badge.
+    window.invoke_select_mail(co_at_verified_id.to_string().into());
+    wait_for(events, "open verified co.at message", || {
+        window.get_reading().id == co_at_verified_id.to_string().as_str()
+            && !window.get_loading()
+            && !window.get_reading().text.is_empty()
+    });
+    assert_eq!(window.get_reading().auth_level, 1);
+    assert_eq!(
+        window.get_reading().auth_label,
+        "域名认证通过（SPF/DKIM/DMARC）"
+    );
+    assert_eq!(window.get_reading().security_banner, "");
+
+    // 3. Switch from verified mail to separate-org co.at mail -> no green badge, no stale state.
+    window.invoke_select_mail(co_at_separate_id.to_string().into());
+    wait_for(events, "open separate co.at message", || {
+        window.get_reading().id == co_at_separate_id.to_string().as_str()
+            && !window.get_loading()
+            && !window.get_reading().text.is_empty()
+    });
+    assert_eq!(window.get_reading().auth_level, 0);
+    assert_eq!(window.get_reading().auth_label, "");
+    assert_eq!(window.get_reading().security_banner, "");
+
+    // 4. DMARC fail -> red failure badge and Chinese warning banner.
+    window.invoke_select_mail(dmarc_fail_id.to_string().into());
+    wait_for(events, "open dmarc fail message", || {
+        window.get_reading().id == dmarc_fail_id.to_string().as_str()
+            && !window.get_loading()
+            && !window.get_reading().text.is_empty()
+    });
+    assert_eq!(window.get_reading().auth_level, 3);
+    assert_eq!(window.get_reading().auth_label, "域名认证未通过（DMARC）");
+    assert!(window.get_reading().security_banner.contains("DMARC"));
+    assert!(window.get_reading().security_high_risk);
+
+    // 5. Switch back to unverified mail -> clears previous failure badge & banner.
+    window.invoke_select_mail(missing_align_id.to_string().into());
+    wait_for(
+        events,
+        "switch back to unverified clears auth state",
+        || {
+            window.get_reading().id == missing_align_id.to_string().as_str()
+                && !window.get_loading()
+                && !window.get_reading().text.is_empty()
+        },
+    );
+    assert_eq!(window.get_reading().auth_level, 0);
+    assert_eq!(window.get_reading().auth_label, "");
+    assert_eq!(window.get_reading().security_banner, "");
+
+    // 6. Switch to QQ account `b`: Google Authentication-Results must NOT verify under QQ boundary.
+    window.invoke_account_view(b.into());
+    wait_for(events, "switch to qq account b for trust isolation", || {
+        window.get_selected_account() == b
+            && window
+                .get_messages()
+                .iter()
+                .any(|row| row.id == b_cross_boundary_id.to_string().as_str())
+    });
+    window.invoke_select_mail(b_cross_boundary_id.to_string().into());
+    wait_for(events, "open google-authed mail in qq account b", || {
+        window.get_reading().id == b_cross_boundary_id.to_string().as_str()
+            && !window.get_loading()
+            && !window.get_reading().text.is_empty()
+    });
+    assert_eq!(window.get_reading().auth_level, 0);
+    assert_eq!(window.get_reading().auth_label, "");
+
+    // Switch back to account `a` for subsequent S7/S6 checks.
+    window.invoke_account_view(a.into());
+    wait_for(events, "restore account a after s8.1 checks", || {
+        window.get_selected_account() == a
+    });
 }
