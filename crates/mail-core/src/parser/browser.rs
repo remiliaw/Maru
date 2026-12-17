@@ -1,7 +1,7 @@
 //! One short-lived loopback capability per preview. Never export mail to disk.
 use super::{
-    InlineImage, LayoutMarkup, NodeData, ParseError, ParsedMail, RemotePicture, dom, invisible,
-    layout, media, remote,
+    InlineImage, LayoutMarkup, NodeData, ParseError, ParsedMail, RemotePicture, budget, css_urls,
+    dom, invisible, layout, media, remote,
 };
 use std::{
     io::{self, Read, Write},
@@ -11,13 +11,44 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_OUTPUT: usize = 12 * 1024 * 1024;
+const MAX_OUTPUT: usize = budget::MAX_BROWSER_OUTPUT_BYTES;
 const LIFETIME: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct PreviewLink {
+    pub url: String,
+    pub host: String,
+    pub unicode_host: String,
+    pub display_text: String,
+    pub has_mismatch: bool,
+    pub risk_label: String,
+    pub risk_level: u8,
+    pub reasons: Vec<String>,
+}
+
+impl From<super::MailLink> for PreviewLink {
+    fn from(link: super::MailLink) -> Self {
+        let has_mismatch = link.has_text_mismatch();
+        let risk_label = link.badge_label().to_owned();
+        let risk_level = link.risk_level();
+        let reasons = link.warning_messages();
+        Self {
+            url: link.url,
+            host: link.host,
+            unicode_host: link.unicode_host,
+            display_text: link.display_text,
+            has_mismatch,
+            risk_label,
+            risk_level,
+            reasons,
+        }
+    }
+}
 
 pub(super) struct Preview {
     markup: LayoutMarkup,
     inline: Vec<InlineImage>,
-    links: Vec<String>,
+    links: Vec<PreviewLink>,
     scripts: String,
 }
 
@@ -56,8 +87,14 @@ impl Preview {
         }
         let tree = dom(html);
         let mut scripts = String::new();
-        let mut pending = vec![tree.document.clone()];
-        while let Some(node) = pending.pop() {
+        let mut pending = vec![(tree.document.clone(), 0usize)];
+        let mut visited = 0usize;
+        let mut css_budget = budget::CssBudget::default();
+        while let Some((node, depth)) = pending.pop() {
+            if depth > budget::MAX_DOM_DEPTH || visited >= budget::MAX_DOM_NODES {
+                return Ok(fallback());
+            }
+            visited += 1;
             if let NodeData::Element { name, attrs, .. } = &node.data {
                 if &*name.local == "script" {
                     if &*name.ns == "http://www.w3.org/1999/xhtml"
@@ -73,7 +110,9 @@ impl Preview {
                         for child in node.children.borrow().iter() {
                             if let NodeData::Text { contents } = &child.data {
                                 let text = contents.borrow();
-                                if scripts.len() + text.len() + 3 <= 64 * 1024 {
+                                if scripts.len() + text.len() + 3
+                                    <= budget::MAX_BROWSER_SCRIPT_BYTES
+                                {
                                     scripts.push_str(&text);
                                     scripts.push_str("\n;\n");
                                 }
@@ -88,11 +127,46 @@ impl Preview {
                 ) {
                     continue;
                 }
-                attrs.borrow_mut().retain(|a| {
-                    !matches!(&*a.name.local, "style" | "media" | "sizes") || safe_css(&a.value)
-                });
+                {
+                    let mut attr_list = attrs.borrow_mut();
+                    for attr in attr_list.iter() {
+                        let key = attr.name.local.as_ref();
+                        if matches!(key, "style" | "media" | "sizes")
+                            && safe_css(&attr.value)
+                            && css_urls::visit_values_budgeted(
+                                &attr.value,
+                                key == "style",
+                                &mut css_budget,
+                                |_, _| {},
+                            )
+                            .is_err()
+                        {
+                            return Ok(fallback());
+                        }
+                    }
+                    attr_list.retain(|a| {
+                        !matches!(&*a.name.local, "style" | "media" | "sizes") || safe_css(&a.value)
+                    });
+                }
                 if &*name.local == "style" {
-                    node.children.borrow_mut().retain(|child| {
+                    let mut style_children = node.children.borrow_mut();
+                    for child in style_children.iter() {
+                        if let NodeData::Text { contents } = &child.data {
+                            let text = contents.borrow();
+                            if safe_css(&text)
+                                && css_urls::visit_values_budgeted(
+                                    &text,
+                                    false,
+                                    &mut css_budget,
+                                    |_, _| {},
+                                )
+                                .is_err()
+                            {
+                                return Ok(fallback());
+                            }
+                        }
+                    }
+                    style_children.retain(|child| {
                         matches!(&child.data, NodeData::Text { contents } if safe_css(&contents.borrow()))
                     });
                 }
@@ -102,7 +176,10 @@ impl Preview {
                 matches!(&child.data,NodeData::Element{name,..} if &*name.local=="head")
                     || !invisible(child)
             });
-            pending.extend(children.iter().rev().cloned());
+            if visited.saturating_add(children.len()) > budget::MAX_DOM_NODES.saturating_add(64) {
+                return Ok(fallback());
+            }
+            pending.extend(children.iter().rev().map(|c| (c.clone(), depth + 1)));
         }
         let links = media::links_from_tree(None, Some(&tree));
         let Some(markup) = layout::from_tree(&tree, &mail.inline_images, &links) else {
@@ -111,7 +188,7 @@ impl Preview {
         Ok(Self {
             markup,
             inline: mail.inline_images.clone(),
-            links: links.into_iter().map(|l| l.url).collect(),
+            links: links.into_iter().map(PreviewLink::from).collect(),
             scripts,
         })
     }
@@ -465,7 +542,10 @@ mod tests {
         let mut preview = fixture();
         let urls = preview.urls();
         assert_eq!(urls.len(), 4);
-        assert_eq!(preview.links, ["https://example.test/doc"]);
+        assert_eq!(preview.links.len(), 1);
+        assert_eq!(preview.links[0].url, "https://example.test/doc");
+        assert_eq!(preview.links[0].host, "example.test");
+        assert_eq!(preview.links[0].risk_level, 0);
         assert!(preview.scripts.contains("WorkerOK") && !preview.scripts.contains("bad()"));
         let offline = preview.render(&[]).unwrap();
         let online = preview.render(&pixels(&urls, &|| true)).unwrap();
@@ -619,6 +699,36 @@ mod tests {
         drop(reader);
         thread::sleep(Duration::from_millis(100));
         assert!(revoked(&replacement));
+    }
+
+    #[test]
+    fn preview_read_exposes_link_risk_metadata_and_canonical_hosts() {
+        let mail = parse_mail(
+            r#"Content-Type: text/html; charset=utf-8
+
+            <a href="https://evil.example/x">https://paypal.com/login</a>
+            <a href="https://你好.example.test/p">中文</a>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        let preview = Preview::mail(&mail).unwrap();
+        let reader = Arc::new(());
+        let mut exports = HtmlExports::default();
+        let url = exports
+            .start_with(preview, Arc::downgrade(&reader), pixels)
+            .unwrap();
+        let response = post(&url, "read").unwrap();
+        let (_, json_body) = response.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
+        let links = parsed[1].as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0]["host"], "evil.example");
+        assert_eq!(links[0]["has_mismatch"], true);
+        assert_eq!(links[0]["risk_level"], 2);
+        assert_eq!(links[0]["risk_label"], "域名不符");
+        assert_eq!(links[1]["host"], "xn--6qq79v.example.test");
+        assert_eq!(links[1]["unicode_host"], "你好.example.test");
+        assert_eq!(links[1]["risk_level"], 1);
     }
 
     #[test]

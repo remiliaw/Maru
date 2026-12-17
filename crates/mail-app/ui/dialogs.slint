@@ -1,6 +1,6 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 import { AppStyle, Caption, Rule } from "shared.slint";
-import { AccountForm, AccountRow, AttachmentRow, DraftForm, OutboxRow } from "types.slint";
+import { AccountForm, AccountRow, AttachmentConfirm, AttachmentRow, CachePrivacyInfo, DraftForm, LinkConfirm, OutboxRow } from "types.slint";
 
 export component Overlay inherits Rectangle {
     background: #0007;
@@ -240,6 +240,7 @@ export component ComposeDialog inherits Overlay {
     in property <[AttachmentRow]> attachments;
     in property <string> attachment-total;
     in property <bool> file-busy;
+    in property <string> reply-notice;
     callback cancel(DraftForm);
     callback change(DraftForm);
     callback send(DraftForm);
@@ -268,6 +269,7 @@ export component ComposeDialog inherits Overlay {
                     toggled => { root.change(root.values()); } }
             }
             to-field := LineEdit { height: 34px; text: root.draft.to; placeholder-text: "收件人（多个地址用逗号分隔）"; enabled: !root.busy; edited => { root.change(root.values()); } }
+            if root.reply-notice != "": Caption { text: root.reply-notice; color: AppStyle.warning; wrap: word-wrap; }
             cc-field := LineEdit { height: 34px; text: root.draft.cc; placeholder-text: "抄送"; enabled: !root.busy; edited => { root.change(root.values()); } }
             subject-field := LineEdit { height: 34px; text: root.draft.subject; placeholder-text: "主题"; enabled: !root.busy; edited => { root.change(root.values()); } }
             message := TextEdit { text: root.draft.body; placeholder-text: "撰写邮件正文"; wrap: word-wrap; enabled: !root.busy; vertical-stretch: 1; edited => { root.change(root.values()); } }
@@ -368,6 +370,257 @@ export component DeleteDialog inherits Overlay {
             HorizontalLayout { alignment: end; spacing: 8px;
                 Button { text: "删除"; primary: true; clicked => { root.confirm(); } }
                 Button { text: "取消"; clicked => { root.cancel(); } }
+            }
+        }
+    }
+}
+
+export component AttachmentConfirmDialog inherits Overlay {
+    in property <AttachmentConfirm> info;
+    callback cancel;
+    callback confirm;
+    Sheet {
+        width: min(520px, root.width - 44px);
+        height: min(520px, root.height - 44px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 20px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.info.high-risk ? "高风险附件安全提示" : "附件安全提示";
+                    font-size: 20px; font-weight: 650;
+                    color: root.info.high-risk ? AppStyle.danger : Palette.foreground;
+                    horizontal-stretch: 1; vertical-alignment: center;
+                }
+                if root.info.risk-label != "": Text {
+                    text: root.info.risk-label;
+                    font-size: 12px; font-weight: 650;
+                    color: root.info.high-risk ? AppStyle.danger : AppStyle.warning;
+                    vertical-alignment: center;
+                }
+            }
+            if root.info.sender-notice != "": Rectangle {
+                border-radius: 4px; border-width: 1px;
+                background: root.info.sender-high-risk ? AppStyle.danger-bg : AppStyle.warning-bg;
+                border-color: root.info.sender-high-risk ? AppStyle.danger : AppStyle.warning;
+                VerticalLayout {
+                    padding: 8px;
+                    Text {
+                        text: root.info.sender-notice;
+                        font-size: 12px;
+                        color: root.info.sender-high-risk ? AppStyle.danger : AppStyle.warning;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            Caption { text: "完整文件名（已净化不可见或方向控制字符）"; }
+            TextEdit {
+                text: root.info.filename;
+                read-only: true; wrap: char-wrap; height: 56px;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: root.info.extension != "" ? "真实扩展名：." + root.info.extension : "真实扩展名：无扩展名";
+                    font-weight: 650;
+                    color: root.info.high-risk ? AppStyle.danger : Palette.foreground;
+                }
+                Caption { text: "声明类型：" + root.info.mime-type + "  ·  " + root.info.size; horizontal-stretch: 1; vertical-alignment: center; }
+            }
+            Rule { height: 1px; }
+            Text {
+                text: root.info.reasons;
+                wrap: word-wrap;
+                vertical-stretch: 1;
+            }
+            Caption {
+                text: "Maru 不会运行附件；保存后请勿轻易运行，请先核实发件人身份。";
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                Button { text: "继续保存"; clicked => { root.confirm(); } }
+                Button { text: "取消"; primary: true; clicked => { root.cancel(); } }
+            }
+        }
+    }
+}
+
+export component LinkDialog inherits Overlay {
+    in property <LinkConfirm> info;
+    callback cancel;
+    callback confirm;
+    Sheet {
+        width: min(560px, root.width - 44px);
+        height: min(470px, root.height - 44px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 20px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.info.risk-level >= 2 ? "高风险链接安全警告" : root.info.risk-level == 1 ? "链接安全提示" : "打开邮件链接";
+                    font-size: 20px; font-weight: 650;
+                    color: root.info.risk-level >= 2 ? AppStyle.danger : Palette.foreground;
+                    horizontal-stretch: 1; vertical-alignment: center;
+                }
+                if root.info.risk-label != "": Text {
+                    text: root.info.risk-label;
+                    font-size: 12px; font-weight: 650;
+                    color: root.info.risk-level >= 2 ? AppStyle.danger : AppStyle.warning;
+                    vertical-alignment: center;
+                }
+            }
+            if root.info.has-mismatch: Rectangle {
+                border-radius: 4px; border-width: 1px;
+                background: AppStyle.danger-bg; border-color: AppStyle.danger;
+                VerticalLayout {
+                    padding: 8px; spacing: 4px;
+                    Text { text: "邮件显示文字：" + root.info.display-text; font-size: 12px; wrap: word-wrap; }
+                    Text { text: "实际访问域名：" + root.info.host; font-size: 12px; font-weight: 650; color: AppStyle.danger; wrap: word-wrap; }
+                }
+            }
+            Text {
+                text: "实际目标域名：" + root.info.host;
+                font-weight: 650;
+                color: root.info.risk-level >= 2 ? AppStyle.danger : Palette.foreground;
+                wrap: word-wrap;
+            }
+            if root.info.unicode-host != "" && root.info.unicode-host != root.info.host: Caption {
+                text: "国际化域名（IDN）显示形态：" + root.info.unicode-host + "（上方为真实 Punycode 域名）";
+                wrap: word-wrap;
+            }
+            Caption { text: "完整目标链接"; }
+            TextEdit { text: root.info.url; read-only: true; wrap: char-wrap; height: 76px; }
+            if root.info.reasons != "": Text {
+                text: root.info.reasons;
+                wrap: word-wrap;
+                color: root.info.risk-level >= 2 ? AppStyle.danger : AppStyle.warning;
+                vertical-stretch: 1;
+            }
+            if root.info.reasons == "": Caption {
+                text: "外部网站将获知你的访问，请确认链接来源可信后再打开。";
+                wrap: word-wrap;
+                vertical-stretch: 1;
+            }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                if root.info.risk-level > 0: Button { text: "仍要打开"; clicked => { root.confirm(); } }
+                if root.info.risk-level > 0: Button { text: "取消"; primary: true; clicked => { root.cancel(); } }
+                if root.info.risk-level == 0: Button { text: "在系统浏览器打开"; primary: true; clicked => { root.confirm(); } }
+                if root.info.risk-level == 0: Button { text: "取消"; clicked => { root.cancel(); } }
+            }
+        }
+    }
+}
+
+export component CachePrivacyDialog inherits Overlay {
+    in property <CachePrivacyInfo> info;
+    in property <bool> busy;
+    callback close;
+    callback retention-changed(int);
+    callback request-clear;
+    Sheet {
+        width: min(500px, root.width - 44px);
+        height: min(370px, root.height - 44px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 20px; spacing: 10px;
+            Text { text: "本地缓存与隐私"; font-size: 20px; font-weight: 600; }
+            Text {
+                text: "本地邮件正文、HTML、内嵌图片、邮件头、草稿与待发送队列均使用 AES-256-GCM 加密存储，主密钥由系统凭据库托管。";
+                wrap: word-wrap;
+            }
+            Rule { height: 1px; }
+            Caption { text: root.info.summary; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 12px;
+                Caption { text: "正文缓存保留期限"; vertical-alignment: center; }
+                ComboBox {
+                    height: 34px;
+                    model: ["不限", "7 天", "30 天", "90 天", "180 天"];
+                    current-index: root.info.retention-index;
+                    enabled: !root.busy && !root.info.env-override;
+                    selected => { root.retention-changed(self.current-index); }
+                }
+            }
+            if root.info.env-override: Caption {
+                text: "当前由环境变量 MARU_CACHE_DAYS=" + root.info.env-days + " 天覆盖。";
+                wrap: word-wrap;
+            }
+            Caption {
+                text: "超期邮件仅清理本地离线正文与内嵌缩略图，不会删除邮箱账号、草稿和待发送任务。";
+                wrap: word-wrap;
+                vertical-stretch: 1;
+            }
+            Rule { height: 1px; }
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    height: 34px;
+                    text: "清除全部本地缓存";
+                    enabled: !root.busy;
+                    clicked => { root.request-clear(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    height: 34px;
+                    text: "关闭";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => { root.close(); }
+                }
+            }
+        }
+    }
+}
+
+export component ClearCacheConfirmDialog inherits Overlay {
+    in property <string> preserve-note;
+    in property <bool> busy;
+    callback cancel;
+    callback confirm;
+    Sheet {
+        width: min(470px, root.width - 44px);
+        height: min(290px, root.height - 44px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        VerticalLayout {
+            padding: 20px; spacing: 10px;
+            Text {
+                text: "清除全部本地缓存？";
+                font-size: 20px; font-weight: 650;
+                color: AppStyle.danger;
+            }
+            Text {
+                text: "将安全擦除并清空所有已缓存的邮件头、正文、HTML、内嵌缩略图、文件夹列表、附件索引、认证轨迹与本地联系人记录，并收缩磁盘数据库文件。";
+                wrap: word-wrap;
+            }
+            Caption { text: root.preserve-note; wrap: word-wrap; }
+            Caption {
+                text: "清除后不影响服务器上的邮件，下次同步时可重新拉取。";
+                wrap: word-wrap;
+                vertical-stretch: 1;
+            }
+            HorizontalLayout {
+                alignment: end; spacing: 8px;
+                Button {
+                    height: 34px;
+                    text: root.busy ? "正在清除…" : "确认清除";
+                    enabled: !root.busy;
+                    clicked => { root.confirm(); }
+                }
+                Button {
+                    height: 34px;
+                    text: "取消";
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => { root.cancel(); }
+                }
             }
         }
     }

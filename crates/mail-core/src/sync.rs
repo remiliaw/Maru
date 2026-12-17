@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::{
     ServiceError,
-    attachments::{self, AttachmentError},
+    attachments::{self, AttachmentError, SavedAttachment},
     imap_client::{FolderDelta, ImapClient, MessageChange},
     parser::{ParseError, ParsedMail, parse_mail},
     storage::{Storage, StorageError},
@@ -63,18 +63,18 @@ impl SyncEngine {
         id: i64,
         part_id: u32,
         path: PathBuf,
-    ) -> Result<PathBuf, SyncError> {
+    ) -> Result<SavedAttachment, SyncError> {
         let directory = attachments::validate_destination(&path)?.to_owned();
         if let Some((file, _)) = self.download_file(id, part_id, directory).await? {
-            return Ok(
-                tokio::task::spawn_blocking(move || attachments::persist_as(file, &path))
-                    .await
-                    .map_err(|_| ServiceError::WorkerUnavailable)??,
-            );
+            return Ok(tokio::task::spawn_blocking(move || {
+                attachments::persist_as_checked(file, &path)
+            })
+            .await
+            .map_err(|_| ServiceError::WorkerUnavailable)??);
         }
         let raw = self.attachment_source(id).await?;
         Ok(
-            tokio::task::spawn_blocking(move || attachments::save_as(&raw, part_id, &path))
+            tokio::task::spawn_blocking(move || attachments::save_as_checked(&raw, part_id, &path))
                 .await
                 .map_err(|_| ServiceError::WorkerUnavailable)??,
         )
@@ -86,24 +86,37 @@ impl SyncEngine {
         part_id: u32,
         directory: &Path,
     ) -> Result<PathBuf, SyncError> {
+        Ok(self
+            .save_attachment_checked(id, part_id, directory)
+            .await?
+            .path)
+    }
+
+    pub async fn save_attachment_checked(
+        &self,
+        id: i64,
+        part_id: u32,
+        directory: &Path,
+    ) -> Result<SavedAttachment, SyncError> {
+        attachments::validate_directory(directory)?;
         if let Some((file, name)) = self
             .download_file(id, part_id, directory.to_owned())
             .await?
         {
             let dir = directory.to_owned();
             return Ok(tokio::task::spawn_blocking(move || {
-                attachments::persist(file, &dir, &name)
+                attachments::persist_checked(file, &dir, &name)
             })
             .await
             .map_err(|_| ServiceError::WorkerUnavailable)??);
         }
         let raw = self.attachment_source(id).await?;
         let directory = directory.to_owned();
-        Ok(
-            tokio::task::spawn_blocking(move || attachments::save(&raw, part_id, &directory))
-                .await
-                .map_err(|_| ServiceError::WorkerUnavailable)??,
-        )
+        Ok(tokio::task::spawn_blocking(move || {
+            attachments::save_checked(&raw, part_id, &directory)
+        })
+        .await
+        .map_err(|_| ServiceError::WorkerUnavailable)??)
     }
 
     async fn download_file(

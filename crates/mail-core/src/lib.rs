@@ -33,3 +33,5 @@ pub use service_error::ServiceError;
 
 #[cfg(feature = "mail-protocols")]
 pub mod mail_headers;
+#[cfg(feature = "mail-protocols")]
+pub mod security;

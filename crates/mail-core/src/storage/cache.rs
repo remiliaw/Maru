@@ -1,5 +1,9 @@
-//! Logical byte budget for re-downloadable content only. SQLite reuses freed pages.
+//! Logical byte budget and time-based retention for re-downloadable content only.
 use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const RETENTION_PRESETS: [u32; 5] = [0, 7, 30, 90, 180];
+const MAX_RETENTION_DAYS: u32 = 3650;
 
 fn budget() -> i64 {
     std::env::var("MARU_CACHE_MB")
@@ -9,6 +13,83 @@ fn budget() -> i64 {
         .unwrap_or(256)
         * 1024
         * 1024
+}
+
+pub(super) fn env_retention_days() -> Option<u32> {
+    std::env::var("MARU_CACHE_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|d| d.min(MAX_RETENTION_DAYS))
+}
+
+pub(super) fn effective_retention_days(
+    db: &Connection,
+    cipher: &crypto::StorageCipher,
+) -> Result<(u32, bool)> {
+    if let Some(days) = env_retention_days() {
+        return Ok((days, true));
+    }
+    let key = DesktopKey::CacheRetentionDays.key();
+    let stored = super::read_desktop_value_sync(db, cipher, &key)?;
+    let days = stored
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|d| d.min(MAX_RETENTION_DAYS))
+        .unwrap_or(0);
+    Ok((days, false))
+}
+
+pub(super) fn trim_to_budget(db: &mut Connection) -> Result<bool> {
+    let limit = budget();
+    let used: i64 = db
+        .query_row("SELECT bytes FROM cache_usage WHERE id=1", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+    if used <= limit {
+        return Ok(false);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    trim(&tx, limit)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub(super) fn prune_expired(db: &mut Connection, days: u32, now_unix: i64) -> Result<u64> {
+    if days == 0 {
+        return Ok(0);
+    }
+    let cutoff = now_unix.saturating_sub(i64::from(days) * 86_400);
+    let ids = {
+        let mut stmt = db.prepare(
+            "SELECT id FROM messages WHERE readable_text IS NOT NULL AND date > 0 AND date < ?1",
+        )?;
+        stmt.query_map([cutoff], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let count = ids.len() as u64;
+    for id in ids {
+        evict(&tx, id)?;
+    }
+    tx.commit()?;
+    Ok(count)
+}
+
+pub(super) fn prune_expired_now(
+    db: &mut Connection,
+    cipher: &crypto::StorageCipher,
+) -> Result<u64> {
+    let (days, _) = effective_retention_days(db, cipher)?;
+    if days == 0 {
+        return Ok(0);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    prune_expired(db, days, now)
 }
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {

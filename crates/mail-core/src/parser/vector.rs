@@ -39,14 +39,18 @@ pub struct SvgRasterBudget {
 impl Default for SvgRasterBudget {
     fn default() -> Self {
         Self {
-            attempts: 16,
-            pixels: 512 * 512,
+            attempts: super::budget::MAX_SVG_RASTERS,
+            pixels: super::budget::MAX_SVG_TOTAL_PIXELS,
         }
     }
 }
 
 impl SvgRasterBudget {
-    pub(super) fn read(&mut self, root: &Handle) -> Option<((u32, u32), Raster, ResponsiveSvg)> {
+    pub(super) fn read_with_pixel_budget(
+        &mut self,
+        root: &Handle,
+        msg_pixels: &mut super::budget::ImagePixelBudget,
+    ) -> Option<((u32, u32), Raster, ResponsiveSvg)> {
         self.attempts = self.attempts.checked_sub(1)?;
         if self.pixels == 0 {
             return None;
@@ -65,7 +69,7 @@ impl SvgRasterBudget {
             .sort_by_key(|range| std::cmp::Reverse(range.as_ref().map_or(0, |range| range.start)));
         let tree = Self::tree(&xml)?;
         let size = tree.size();
-        let raster = self.rasterize(&tree)?;
+        let raster = self.rasterize(&tree, Some(msg_pixels))?;
         Some((
             (
                 size.width().round().clamp(1., 8192.) as u32,
@@ -103,7 +107,7 @@ impl SvgRasterBudget {
         let xml = roxmltree::Document::parse(&markup).ok()?;
         // Only the validated root dimensions have changed. References are identical.
         let tree = Self::tree(&xml)?;
-        self.rasterize(&tree)
+        self.rasterize(&tree, None)
     }
 
     fn tree(xml: &roxmltree::Document<'_>) -> Option<usvg::Tree> {
@@ -118,7 +122,11 @@ impl SvgRasterBudget {
         usvg::Tree::from_xmltree(xml, &options).ok()
     }
 
-    fn rasterize(&mut self, tree: &usvg::Tree) -> Option<Raster> {
+    fn rasterize(
+        &mut self,
+        tree: &usvg::Tree,
+        msg_pixels: Option<&mut super::budget::ImagePixelBudget>,
+    ) -> Option<Raster> {
         if tree.root().children().is_empty() {
             return None;
         }
@@ -150,6 +158,11 @@ impl SvgRasterBudget {
             height as f32,
             &mut layer_budget,
         )?;
+        if let Some(budget) = msg_pixels
+            && !budget.try_consume(u64::from(width) * u64::from(height))
+        {
+            return None;
+        }
         resvg::render(tree, transform, &mut pixmap.as_mut());
         self.pixels = pixels;
         Some(Raster {

@@ -80,9 +80,14 @@ struct Node {
 }
 
 impl Node {
-    fn plan(body: &BodyStructure<'_>, path: String, count: &mut usize) -> Option<Self> {
+    fn plan(
+        body: &BodyStructure<'_>,
+        path: String,
+        depth: usize,
+        count: &mut usize,
+    ) -> Option<Self> {
         *count += 1;
-        if *count > 48 || path.len() > 32 {
+        if depth > crate::parser::budget::MAX_MIME_DEPTH || *count > 48 || path.len() > 32 {
             return None;
         }
         let mut node = Self {
@@ -106,8 +111,12 @@ impl Node {
                     } else {
                         format!("{}.", node.path)
                     };
-                    node.children
-                        .push(Self::plan(child, format!("{prefix}{}", i + 1), count)?);
+                    node.children.push(Self::plan(
+                        child,
+                        format!("{prefix}{}", i + 1),
+                        depth + 1,
+                        count,
+                    )?);
                 }
             }
             BodyStructure::Text { common, other, .. }
@@ -209,7 +218,7 @@ fn assemble(tree: Node, mut data: BTreeMap<String, Vec<u8>>) -> Option<Preview> 
     let mut preview = Preview::default();
     let mut offsets = BTreeMap::new();
     tree.append(&mut data, &mut preview.raw, &mut offsets)?;
-    let message = MessageParser::default().parse(&preview.raw)?;
+    let message = crate::parser::bounded_mime_parser().parse(&preview.raw)?;
     for part in message.attachments() {
         if let Some(section) = offsets.remove(&(part.offset_body() as usize)) {
             let expected = if section.base64 {
@@ -261,7 +270,7 @@ async fn selective<T: Transport>(session: &mut Session<T>, uid: u32) -> Result<O
                         size = *n;
                     }
                     if let AttributeValue::BodyStructure(body) = attr {
-                        tree = Node::plan(body, String::new(), &mut 0);
+                        tree = Node::plan(body, String::new(), 0, &mut 0);
                     }
                 }
             }
@@ -269,7 +278,7 @@ async fn selective<T: Transport>(session: &mut Session<T>, uid: u32) -> Result<O
     )
     .await?;
     let fallback = || {
-        if size > 64 * 1024 * 1024 {
+        if size as usize > crate::parser::budget::MAX_RAW_MIME_BYTES {
             Err(ServiceError::MessageTooLarge)
         } else {
             Ok(None)

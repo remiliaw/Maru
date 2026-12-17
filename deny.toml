@@ -1,0 +1,108 @@
+# Supply-chain & dependency security policy for Maru (`cargo-deny`).
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = [
+    # Direct & transitive (`async-imap`, `i-slint-core`) unmaintained notice; no security vulnerability.
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 unmaintained notice only; migrating away requires upstream/major refactor beyond S7." },
+]
+
+[licenses]
+version = 2
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+ignore = true
+
+[[licenses.exceptions]]
+name = "slint"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "slint-build"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "slint-macros"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-backend-linuxkms"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-backend-selector"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-backend-winit"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-common"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-compiler"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-core"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-core-macros"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-renderer-skia"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[[licenses.exceptions]]
+name = "i-slint-renderer-software"
+allow = ["GPL-3.0-only", "LicenseRef-Slint-Royalty-free-2.0", "LicenseRef-Slint-Software-3.0"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    # AGENTS.md hard constraint: disallow Chromium / Electron / Tauri / WebView crates.
+    { name = "tauri" },
+    { name = "wry" },
+    { name = "tao" },
+    { name = "webview2-com" },
+    { name = "webkit2gtk" },
+    { name = "cef" },
+    { name = "chromiumoxide" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

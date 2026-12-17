@@ -33,21 +33,60 @@ async fn mailbox<const MAILS: u32>() {
     .await
     .unwrap();
     let start = Instant::now();
-    db.call(|db| {
-        let tx=db.transaction()?;
+    db.call_ctx(|ctx| {
+        let tx = ctx.db.transaction()?;
         {
-            let mut insert=tx.prepare("INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred,readable_text,thread_id)
-                VALUES ('inbox',?1,?1,?2,'Fixture','sender@example.test',?3,0,?4,?5)")?;
+            let mut insert = tx.prepare(
+                "INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred,readable_text,recipients,thread_id)
+                 VALUES ('inbox',?1,?1,?2,?3,?4,?5,0,?6,?7,?8)",
+            )?;
             for uid in 1..=MAILS {
-                let thread=(uid-1)/4;
-                let subject=if uid%50==0 {format!("收据 {thread}")} else {format!("项目进度 {thread}")};
-                let body=(uid%10==0).then(||"缓存正文，项目状态和下一步安排。".repeat(18));
-                insert.execute(params![uid,subject,uid%5!=0,body,format!("m:thread-{thread}@example.test")])?;
+                let thread = (uid - 1) / 4;
+                let subject = if uid % 50 == 0 {
+                    format!("收据 {thread}")
+                } else {
+                    format!("项目进度 {thread}")
+                };
+                let body = (uid % 10 == 0).then(|| "缓存正文，项目状态和下一步安排。".repeat(18));
+                let subject_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::message_aad("subject", "inbox", uid), &subject)?;
+                let name_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::message_aad("sender_name", "inbox", uid), "Fixture")?;
+                let addr_enc = ctx.cipher.encrypt_str(
+                    &crypto::message_aad("sender_address", "inbox", uid),
+                    "sender@example.test",
+                )?;
+                let body_enc = ctx.cipher.encrypt_opt_str(
+                    &crypto::message_aad("readable_text", "inbox", uid),
+                    body.as_deref(),
+                )?;
+                let rec_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::message_aad("recipients", "inbox", uid), "")?;
+                let tid = format!(
+                    "m:{}",
+                    ctx.cipher
+                        .blind_index("msg_id", &format!("thread-{thread}@example.test"))
+                );
+                insert.execute(params![
+                    uid,
+                    subject_enc,
+                    name_enc,
+                    addr_enc,
+                    uid % 5 != 0,
+                    body_enc,
+                    rec_enc,
+                    tid
+                ])?;
             }
         }
         tx.commit()?;
         Ok(())
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     println!(
         "mailbox={MAILS}, page={PAGE}, threads={}, seed={:.3} ms",
         MAILS / 4,
@@ -90,7 +129,7 @@ async fn mailbox<const MAILS: u32>() {
     for (name, mut samples) in [
         ("inbox first page", pages),
         ("inbox last page", last_pages),
-        ("keyword search (SQLite LIKE)", searches),
+        ("keyword search (streaming AEAD)", searches),
         ("conversation aggregation", conversations),
     ] {
         let first = samples[0];
@@ -141,12 +180,38 @@ async fn sparse_unread_and_folders() {
     }
     discovery.sort_unstable();
     assert_eq!(db.folders("bench").await.unwrap().len(), 200);
-    db.call(|db| {
-        db.execute_batch(
-            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<100000)
-        INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred)
-        SELECT 'f0',i,i,'Fixture','Bench','bench@example.test',i%500<>0,0 FROM seq;",
-        )?;
+    db.call_ctx(|ctx| {
+        let tx = ctx.db.transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred,recipients)
+                 VALUES ('f0',?1,?1,?2,?3,?4,?5,0,?6)",
+            )?;
+            for uid in 1..=100_000u32 {
+                let subject_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::message_aad("subject", "f0", uid), "Fixture")?;
+                let name_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::message_aad("sender_name", "f0", uid), "Bench")?;
+                let addr_enc = ctx.cipher.encrypt_str(
+                    &crypto::message_aad("sender_address", "f0", uid),
+                    "bench@example.test",
+                )?;
+                let rec_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::message_aad("recipients", "f0", uid), "")?;
+                insert.execute(params![
+                    uid,
+                    subject_enc,
+                    name_enc,
+                    addr_enc,
+                    uid % 500 != 0,
+                    rec_enc
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     })
     .await

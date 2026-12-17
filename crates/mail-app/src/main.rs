@@ -51,6 +51,9 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
                         window.set_account_busy(false);
                         window.set_account_notice(message.into());
                     }
+                    BackendCommand::ClearLocalCache => {
+                        window.set_cache_busy(false);
+                    }
                     _ => {}
                 }
             }
@@ -156,6 +159,10 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
         }
     });
     let handlers = bind.clone();
+    window.on_confirm_save_attachment(move || handlers(BackendCommand::ConfirmSaveAttachment));
+    let handlers = bind.clone();
+    window.on_cancel_save_attachment(move || handlers(BackendCommand::CancelSaveAttachment));
+    let handlers = bind.clone();
     window.on_discard_draft(move || handlers(BackendCommand::DiscardDraft));
     let handlers = bind.clone();
     window.on_show_outbox(move || handlers(BackendCommand::ShowOutbox));
@@ -227,6 +234,18 @@ fn connect(window: &AppWindow, commands: mpsc::Sender<BackendCommand>) {
         };
         handlers(BackendCommand::Batch(action));
     });
+    let handlers = bind.clone();
+    window.on_open_cache_privacy(move || handlers(BackendCommand::ShowCachePrivacy));
+    let handlers = bind.clone();
+    window.on_cache_retention_changed(move |index| {
+        if let Ok(idx) = usize::try_from(index)
+            && let Some(&days) = mail_core::storage::RETENTION_PRESETS.get(idx)
+        {
+            handlers(BackendCommand::SetCacheRetention(days));
+        }
+    });
+    let handlers = bind.clone();
+    window.on_clear_local_cache(move || handlers(BackendCommand::ClearLocalCache));
     let handlers = bind.clone();
     window.on_modal_changed(move |modal| handlers(BackendCommand::ModalChanged(modal)));
     let handlers = bind.clone();

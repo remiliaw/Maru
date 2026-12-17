@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::{Result, Storage, StorageError};
+use super::{Result, Storage, StorageError, crypto};
 use crate::smtp_client::PreparedMail;
 
 pub(super) const SCHEMA: &str = "
@@ -110,14 +110,16 @@ impl Storage {
     }
 
     pub async fn draft_in(&self, account: String, slot: DraftSlot) -> Result<Option<String>> {
-        self.call(move |db| {
-            Ok(db
+        self.call_ctx(move |ctx| {
+            let aad = crypto::draft_aad(&account, slot.value());
+            ctx.db
                 .query_row(
                     "SELECT payload FROM drafts WHERE account_id=?1 AND slot=?2",
                     params![account, slot.value()],
-                    |row| row.get(0),
+                    |row| Ok(ctx.cipher.read_str(row, 0, &aad)),
                 )
-                .optional()?)
+                .optional()?
+                .transpose()
         })
         .await
     }
@@ -133,15 +135,18 @@ impl Storage {
         slot: DraftSlot,
         payload: Option<String>,
     ) -> Result<()> {
-        self.call(move |db| {
+        self.call_ctx(move |ctx| {
             if let Some(payload) = payload {
-                db.execute(
+                let encrypted = ctx
+                    .cipher
+                    .encrypt_str(&crypto::draft_aad(&account, slot.value()), &payload)?;
+                ctx.db.execute(
                     "INSERT INTO drafts(account_id,slot,payload) VALUES (?1,?2,?3)
                      ON CONFLICT(account_id,slot) DO UPDATE SET payload=excluded.payload",
-                    params![account, slot.value(), payload],
+                    params![account, slot.value(), encrypted],
                 )?;
             } else {
-                db.execute(
+                ctx.db.execute(
                     "DELETE FROM drafts WHERE account_id=?1 AND slot=?2",
                     params![account, slot.value()],
                 )?;
@@ -192,44 +197,106 @@ impl Storage {
     ) -> Result<i64> {
         let account = account.to_owned();
         let draft_account = draft_account.to_owned();
-        self.call(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.call_ctx(move |ctx| {
+            let tx = ctx
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (items, bytes): (i64, i64) = tx.query_row(
                 "SELECT count(*),coalesce(sum(length(mime)),0) FROM outbox WHERE account_id=?1 AND mime IS NOT NULL",
-                [&account], |row| Ok((row.get(0)?,row.get(1)?)),
+                [&account],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             let incoming = i64::try_from(mail.mime.len()).map_err(|_| StorageError::OutboxFull)?;
             if items >= 100 || bytes.saturating_add(incoming) > 128 * 1024 * 1024 {
                 return Err(StorageError::OutboxFull);
             }
+            let mid_key = ctx.cipher.blind_index("outbox_mid", &mail.message_id);
+            let subject_enc = ctx
+                .cipher
+                .encrypt_str(&crypto::outbox_aad("subject", &account, &mid_key), &subject)?;
+            let message_id_enc = ctx.cipher.encrypt_str(
+                &crypto::outbox_aad("message_id", &account, &mid_key),
+                &mail.message_id,
+            )?;
+            let reverse_enc = ctx.cipher.encrypt_opt_str(
+                &crypto::outbox_aad("reverse_path", &account, &mid_key),
+                mail.reverse_path.as_deref(),
+            )?;
+            let recipients_joined = mail.recipients.join("\n");
+            let recipients_enc = ctx.cipher.encrypt_str(
+                &crypto::outbox_aad("recipients", &account, &mid_key),
+                &recipients_joined,
+            )?;
+            let mime_enc = ctx
+                .cipher
+                .encrypt_bytes(&crypto::outbox_aad("mime", &account, &mid_key), &mail.mime)?;
+            let error_enc = ctx
+                .cipher
+                .encrypt_str(&crypto::outbox_aad("error", &account, &mid_key), "")?;
+
             let id = tx.query_row(
-                "INSERT INTO outbox(account_id,subject,message_id,reverse_path,recipients,mime,state)
-                 VALUES (?1,?2,?3,?4,?5,?6,'pending') RETURNING id",
-                params![account,subject,mail.message_id,mail.reverse_path,mail.recipients.join("\n"),mail.mime],
+                "INSERT INTO outbox(account_id,subject,message_id,reverse_path,recipients,mime,state,error,message_id_enc)
+                 VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8) RETURNING id",
+                params![
+                    account,
+                    subject_enc,
+                    mid_key,
+                    reverse_enc,
+                    recipients_enc,
+                    mime_enc,
+                    error_enc,
+                    message_id_enc
+                ],
                 |row| row.get(0),
             )?;
-            tx.execute("INSERT INTO drafts(account_id,slot,payload) VALUES (?1,?2,?3)",params![account,id,draft])?;
-            tx.execute("DELETE FROM drafts WHERE account_id=?1 AND slot=?2", params![draft_account,slot.value()])?;
+            super::record_known_contacts(&tx, &ctx.cipher, &account, &mail.recipients)?;
+            let draft_enc = ctx
+                .cipher
+                .encrypt_str(&crypto::draft_aad(&account, id), &draft)?;
+            tx.execute(
+                "INSERT INTO drafts(account_id,slot,payload) VALUES (?1,?2,?3)",
+                params![account, id, draft_enc],
+            )?;
+            tx.execute(
+                "DELETE FROM drafts WHERE account_id=?1 AND slot=?2",
+                params![draft_account, slot.value()],
+            )?;
             tx.commit()?;
             Ok(id)
-        }).await
+        })
+        .await
     }
 
     pub async fn outbox(&self, account: String) -> Result<Vec<OutboxItem>> {
-        self.call(move |db| {
-            let mut statement = db.prepare(
-                "SELECT id,subject,state,error FROM outbox WHERE account_id=?1
+        self.call_ctx(move |ctx| {
+            let mut statement = ctx.db.prepare(
+                "SELECT id,message_id,subject,state,error FROM outbox WHERE account_id=?1
                  ORDER BY state='done',id DESC LIMIT 100",
             )?;
-            let rows = statement.query_map([account], |row| {
-                Ok(OutboxItem {
-                    id: row.get(0)?,
-                    subject: row.get(1)?,
-                    state: OutboxState::read(row, 2)?,
-                    error: row.get(3)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut rows = statement.query([&account])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let mid_key: String = row.get(1)?;
+                let subject = ctx.cipher.read_str(
+                    row,
+                    2,
+                    &crypto::outbox_aad("subject", &account, &mid_key),
+                )?;
+                let state = OutboxState::read(row, 3)?;
+                let error = ctx.cipher.read_str(
+                    row,
+                    4,
+                    &crypto::outbox_aad("error", &account, &mid_key),
+                )?;
+                items.push(OutboxItem {
+                    id,
+                    subject,
+                    state,
+                    error,
+                });
+            }
+            Ok(items)
         })
         .await
     }
@@ -254,58 +321,115 @@ impl Storage {
     }
 
     pub async fn claim_delivery(&self, account: String, now: i64) -> Result<Option<Delivery>> {
-        self.call(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE outbox SET state=CASE state WHEN 'sending' THEN 'attention' ELSE 'sent_copy' END,
-                 error=CASE state WHEN 'sending' THEN '上次 SMTP 投递中断，需确认是否已送达' ELSE '' END
-                 WHERE account_id=?1 AND state IN ('sending','copying') AND due<=?2",
-                params![account,now],
-            )?;
-            let delivery = tx.query_row(
-                "SELECT id,state,message_id,reverse_path,recipients,mime,attempts FROM outbox
-                 WHERE account_id=?1 AND state IN ('pending','retry','sent_copy') AND due<=?2
-                 ORDER BY id LIMIT 1",
-                params![account,now],
-                |row| {
+        self.call_ctx(move |ctx| {
+            let tx = ctx
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let expired = {
+                let mut stmt = tx.prepare(
+                    "SELECT id,message_id,state FROM outbox
+                     WHERE account_id=?1 AND state IN ('sending','copying') AND due<=?2",
+                )?;
+                stmt.query_map(params![account, now], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        OutboxState::read(r, 2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, mid_key, state) in expired {
+                let (next_state, err_text) = if state == OutboxState::Sending {
+                    ("attention", "上次 SMTP 投递中断，需确认是否已送达")
+                } else {
+                    ("sent_copy", "")
+                };
+                let err_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::outbox_aad("error", &account, &mid_key), err_text)?;
+                tx.execute(
+                    "UPDATE outbox SET state=?2,error=?3 WHERE id=?1",
+                    params![id, next_state, err_enc],
+                )?;
+            }
+            let delivery = {
+                let mut stmt = tx.prepare(
+                    "SELECT id,state,message_id,message_id_enc,reverse_path,recipients,mime,attempts FROM outbox
+                     WHERE account_id=?1 AND state IN ('pending','retry','sent_copy') AND due<=?2
+                     ORDER BY id LIMIT 1",
+                )?;
+                let mut rows = stmt.query(params![account, now])?;
+                if let Some(row) = rows.next()? {
                     let stage = if OutboxState::read(row, 1)? == OutboxState::SentCopy {
                         DeliveryStage::SentCopy
                     } else {
                         DeliveryStage::Smtp
                     };
-                    let recipients: String = row.get(4)?;
-                    Ok(Delivery {
+                    let mid_key: String = row.get(2)?;
+                    let message_id = ctx.cipher.read_str(
+                        row,
+                        3,
+                        &crypto::outbox_aad("message_id", &account, &mid_key),
+                    )?;
+                    let reverse_path = ctx.cipher.read_opt_str(
+                        row,
+                        4,
+                        &crypto::outbox_aad("reverse_path", &account, &mid_key),
+                    )?;
+                    let recipients_raw = ctx.cipher.read_str(
+                        row,
+                        5,
+                        &crypto::outbox_aad("recipients", &account, &mid_key),
+                    )?;
+                    let mime = ctx.cipher.read_bytes(
+                        row,
+                        6,
+                        &crypto::outbox_aad("mime", &account, &mid_key),
+                    )?;
+                    Some(Delivery {
                         id: row.get(0)?,
                         stage,
                         mail: PreparedMail {
-                            message_id: row.get(2)?,
-                            reverse_path: row.get(3)?,
-                            recipients: recipients.lines().map(str::to_owned).collect(),
-                            mime: row.get(5)?,
+                            message_id,
+                            reverse_path,
+                            recipients: recipients_raw.lines().map(str::to_owned).collect(),
+                            mime,
                         },
-                        attempts: row.get(6)?,
+                        attempts: row.get(7)?,
                     })
-                },
-            ).optional()?;
+                } else {
+                    None
+                }
+            };
             if let Some(delivery) = &delivery {
-                tx.execute("UPDATE outbox SET state=?2,due=?3 WHERE id=?1",
-                    params![delivery.id,delivery.stage.active(),now.saturating_add(LEASE_SECONDS)])?;
+                tx.execute(
+                    "UPDATE outbox SET state=?2,due=?3 WHERE id=?1",
+                    params![
+                        delivery.id,
+                        delivery.stage.active(),
+                        now.saturating_add(LEASE_SECONDS)
+                    ],
+                )?;
             }
             tx.commit()?;
             Ok(delivery)
-        }).await
+        })
+        .await
     }
 
     /// Record SMTP acceptance before attempting IMAP. Once accepted, later
     /// retries can only work on the Sent copy.
     pub async fn delivery_accepted(&self, account: &str, id: i64, keep_copy: bool) -> Result<()> {
         let account = account.to_owned();
-        self.call(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let account: String = tx
+        self.call_ctx(move |ctx| {
+            let tx = ctx
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mid_key: String = tx
                 .query_row(
-                    "SELECT account_id FROM outbox WHERE id=?1 AND account_id=?2 AND state='sending'",
-                    params![id,account],
+                    "SELECT message_id FROM outbox WHERE id=?1 AND account_id=?2 AND state='sending'",
+                    params![id, account],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -315,12 +439,15 @@ impl Storage {
                 params![account, id],
             )?;
             if keep_copy {
+                let err_enc = ctx
+                    .cipher
+                    .encrypt_str(&crypto::outbox_aad("error", &account, &mid_key), "")?;
                 tx.execute(
-                    "UPDATE outbox SET state='sent_copy',due=0,attempts=0,error='' WHERE id=?1",
-                    [id],
+                    "UPDATE outbox SET state='sent_copy',due=0,attempts=0,error=?2 WHERE id=?1",
+                    params![id, err_enc],
                 )?;
             } else {
-                finish(&tx, &account, id, "sending")?;
+                finish(&tx, &ctx.cipher, &account, id, "sending")?;
             }
             tx.commit()?;
             Ok(())
@@ -330,9 +457,11 @@ impl Storage {
 
     pub async fn delivery_copied(&self, account: &str, id: i64) -> Result<()> {
         let account = account.to_owned();
-        self.call(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            finish(&tx, &account, id, "copying")?;
+        self.call_ctx(move |ctx| {
+            let tx = ctx
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            finish(&tx, &ctx.cipher, &account, id, "copying")?;
             tx.commit()?;
             Ok(())
         })
@@ -348,22 +477,37 @@ impl Storage {
         error: String,
     ) -> Result<()> {
         let account = account.to_owned();
-        self.call(move |db| {
+        self.call_ctx(move |ctx| {
             let next = match (stage, retry_at) {
                 (DeliveryStage::Smtp, Some(_)) => "retry",
                 (DeliveryStage::Smtp, None) => "attention",
                 (DeliveryStage::SentCopy, Some(_)) => "sent_copy",
                 (DeliveryStage::SentCopy, None) => "copy_attention",
             };
-            let updated = db.execute(
+            let Some(mid_key) = ctx
+                .db
+                .query_row(
+                    "SELECT message_id FROM outbox WHERE id=?1 AND state=?2 AND account_id=?3",
+                    params![id, stage.active(), account],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Err(StorageError::Stale);
+            };
+            let err_enc = ctx
+                .cipher
+                .encrypt_str(&crypto::outbox_aad("error", &account, &mid_key), &error)?;
+            let updated = ctx.db.execute(
                 "UPDATE outbox SET state=?3,due=?4,error=?5,attempts=attempts+1 WHERE id=?1 AND state=?2 AND account_id=?6",
-                params![id,stage.active(),next,retry_at.unwrap_or_default(),error,account],
+                params![id, stage.active(), next, retry_at.unwrap_or_default(), err_enc, account],
             )?;
             if updated != 1 {
                 return Err(StorageError::Stale);
             }
             Ok(())
-        }).await
+        })
+        .await
     }
 
     pub async fn retry_delivery(&self, account: String, id: i64, confirm: bool) -> Result<()> {
@@ -384,11 +528,33 @@ impl Storage {
     }
 }
 
-fn finish(db: &rusqlite::Connection, account: &str, id: i64, expected: &str) -> Result<()> {
+fn finish(
+    db: &rusqlite::Connection,
+    cipher: &super::crypto::StorageCipher,
+    account: &str,
+    id: i64,
+    expected: &str,
+) -> Result<()> {
+    let Some(mid_key) = db
+        .query_row(
+            "SELECT message_id FROM outbox WHERE id=?1 AND state=?2 AND account_id=?3",
+            params![id, expected, account],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Err(StorageError::Stale);
+    };
+    let empty_recipients = cipher.encrypt_str(
+        &super::crypto::outbox_aad("recipients", account, &mid_key),
+        "",
+    )?;
+    let empty_error =
+        cipher.encrypt_str(&super::crypto::outbox_aad("error", account, &mid_key), "")?;
     let updated = db.execute(
-        "UPDATE outbox SET state='done',mime=NULL,reverse_path=NULL,recipients='',error='',due=0
+        "UPDATE outbox SET state='done',mime=NULL,reverse_path=NULL,message_id_enc=NULL,recipients=?4,error=?5,due=0
          WHERE id=?1 AND state=?2 AND account_id=?3",
-        params![id, expected, account],
+        params![id, expected, account, empty_recipients, empty_error],
     )?;
     if updated != 1 {
         return Err(StorageError::Stale);

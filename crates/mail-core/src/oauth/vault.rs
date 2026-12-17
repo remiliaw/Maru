@@ -3,9 +3,8 @@
 use super::*;
 use CredentialService::OAuth;
 
-/// Serialize OS keyring updates across independent clients and Maru processes.
-pub(super) fn lock(account: &str) -> Result<std::fs::File, OAuthError> {
-    use std::{env, fs, path::PathBuf};
+fn lock_path(account: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), OAuthError> {
+    use std::{env, path::PathBuf};
     let directory = env::var_os(if cfg!(windows) {
         "LOCALAPPDATA"
     } else {
@@ -18,17 +17,32 @@ pub(super) fn lock(account: &str) -> Result<std::fs::File, OAuthError> {
     } else {
         ".cache/Maru/oauth-locks"
     });
-    fs::create_dir_all(&directory).map_err(|_| CredentialError::Unavailable)?;
     let name = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(account.as_bytes()));
-    let file = fs::OpenOptions::new()
+    let path = directory.join(name);
+    Ok((directory, path))
+}
+
+/// Serialize OS keyring updates across independent clients and Maru processes.
+pub(super) fn lock(account: &str) -> Result<std::fs::File, OAuthError> {
+    let (directory, path) = lock_path(account)?;
+    crate::storage::ensure_private_directory(&directory)
+        .map_err(|_| CredentialError::Unavailable)?;
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(directory.join(name))
+        .open(&path)
         .map_err(|_| CredentialError::Unavailable)?;
+    crate::storage::harden_private_file(&path).map_err(|_| CredentialError::Unavailable)?;
     file.lock().map_err(|_| CredentialError::Unavailable)?;
     Ok(file)
+}
+
+pub(super) fn remove_lock(account: &str) {
+    if let Ok((_, path)) = lock_path(account) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 const CHUNK: usize = 1000;

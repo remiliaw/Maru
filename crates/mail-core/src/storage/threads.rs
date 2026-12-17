@@ -33,10 +33,10 @@ CREATE TABLE inline_images (
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
     let mut select = db.prepare(
-        "SELECT m.id,f.account_id,m.subject,m.message_id_header
+        "SELECT m.id,f.account_id,m.folder_id,m.uid,m.subject,m.message_id_header
         FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id>?1 ORDER BY m.id LIMIT 500",
     )?;
-    let mut indexer = ThreadIndexer::new(db)?;
+    let mut indexer = ThreadIndexer::new(db, None)?;
     let mut last = 0;
     loop {
         let rows = select
@@ -45,16 +45,20 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if rows.is_empty() {
             break;
         }
-        for (id, account, subject, message_id) in rows {
+        for (id, account, folder_id, uid, subject, message_id) in rows {
             indexer.index(
                 &account,
+                &folder_id,
+                uid,
                 id,
                 &subject,
                 &ThreadHeaders {
@@ -90,7 +94,8 @@ fn subject_key(subject: &str) -> (String, bool) {
 }
 
 /// Prepared once per batch, within the transaction that owns the headers.
-pub(super) struct ThreadIndexer<'db> {
+pub(super) struct ThreadIndexer<'db, 'c> {
+    cipher: Option<&'c crypto::StorageCipher>,
     resolve: rusqlite::Statement<'db>,
     candidates: rusqlite::Statement<'db>,
     merge_messages: rusqlite::Statement<'db>,
@@ -99,9 +104,13 @@ pub(super) struct ThreadIndexer<'db> {
     save: rusqlite::Statement<'db>,
 }
 
-impl<'db> ThreadIndexer<'db> {
-    pub(super) fn new(db: &'db Connection) -> Result<Self> {
+impl<'db, 'c> ThreadIndexer<'db, 'c> {
+    pub(super) fn new(
+        db: &'db Connection,
+        cipher: Option<&'c crypto::StorageCipher>,
+    ) -> Result<Self> {
         Ok(Self {
+            cipher,
             resolve: db.prepare("SELECT thread_id FROM thread_aliases WHERE account_id=?1 AND message_id=?2")?,
             candidates: db.prepare("SELECT DISTINCT m.thread_id FROM messages m JOIN folders f ON f.id=m.folder_id
                 WHERE f.account_id=?1 AND m.subject_key=?2 AND m.thread_id LIKE 'm:%' LIMIT 2")?,
@@ -122,22 +131,46 @@ impl<'db> ThreadIndexer<'db> {
         Ok(())
     }
 
+    fn hash_msg_id(&self, id: &str) -> String {
+        match self.cipher {
+            Some(c) => c.blind_index("msg_id", id),
+            None => id.to_owned(),
+        }
+    }
+
     pub(super) fn index(
         &mut self,
         account: &str,
+        folder_id: &str,
+        uid: u32,
         row: i64,
         subject: &str,
         headers: &ThreadHeaders,
     ) -> Result<()> {
         let (subject, reply) = subject_key(subject);
-        let fallback = format!("s:{subject}");
+        let subject_hash = if subject.is_empty() {
+            String::new()
+        } else if let Some(c) = self.cipher {
+            c.blind_index("subject_key", &subject)
+        } else {
+            subject
+        };
+        let fallback = if subject_hash.is_empty() {
+            "s:".into()
+        } else {
+            format!("s:{subject_hash}")
+        };
         let parent_ids = headers.references.iter().chain(&headers.in_reply_to);
-        let ids = parent_ids.clone().chain(headers.message_id.iter());
+        let ids: Vec<String> = parent_ids
+            .clone()
+            .chain(headers.message_id.iter())
+            .map(|id| self.hash_msg_id(id))
+            .collect();
         let mut known = Vec::new();
-        for id in ids.clone() {
+        for hashed_id in &ids {
             if let Some(key) = self
                 .resolve
-                .query_row(params![account, id], |r| r.get::<_, String>(0))
+                .query_row(params![account, hashed_id], |r| r.get::<_, String>(0))
                 .optional()?
                 && !known.contains(&key)
             {
@@ -145,48 +178,66 @@ impl<'db> ThreadIndexer<'db> {
             }
         }
         let parent = parent_ids.clone().next();
-        let root = parent.or(headers.message_id.as_ref());
+        let root_hash = parent
+            .or(headers.message_id.as_ref())
+            .map(|id| self.hash_msg_id(id));
         let key = if parent.is_some() {
             known
                 .iter()
                 .find(|id| id.starts_with("m:"))
                 .cloned()
-                .or_else(|| root.map(|id| format!("m:{id}")))
+                .or_else(|| root_hash.as_ref().map(|id| format!("m:{id}")))
         } else if let Some(key) = known.first() {
             Some(key.clone())
-        } else if reply || root.is_none() {
+        } else if reply || root_hash.is_none() {
             let candidates = self
                 .candidates
-                .query_map(params![account, subject], |r| r.get::<_, String>(0))?
+                .query_map(params![account, subject_hash], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             match candidates.as_slice() {
-                [key] if !subject.is_empty() => Some(key.clone()),
-                _ if !subject.is_empty() => Some(fallback.clone()),
-                _ => root.map(|id| format!("m:{id}")),
+                [key] if !subject_hash.is_empty() => Some(key.clone()),
+                _ if !subject_hash.is_empty() => Some(fallback.clone()),
+                _ => root_hash.as_ref().map(|id| format!("m:{id}")),
             }
         } else {
-            root.map(|id| format!("m:{id}"))
+            root_hash.as_ref().map(|id| format!("m:{id}"))
         }
         .unwrap_or_else(|| format!("local:{row}"));
         for previous in known {
             self.merge(account, &previous, &key)?;
         }
-        if parent.is_none() && !reply && !subject.is_empty() && key.starts_with("m:") {
+        if parent.is_none() && !reply && !subject_hash.is_empty() && key.starts_with("m:") {
             self.merge(account, &fallback, &key)?;
         }
-        for id in ids {
-            self.alias.execute(params![account, id, key])?;
+        for hashed_id in &ids {
+            self.alias.execute(params![account, hashed_id, key])?;
         }
-        // Message-ID and In-Reply-To are indexed as individual identifiers; keep
-        // complete chains for constructing replies without re-fetching headers.
-        self.save.execute(params![
-            row,
-            headers.message_id,
-            headers.in_reply_to.first(),
-            serde_json::to_string(headers).map_err(|_| StorageError::Profile)?,
-            key,
-            subject
-        ])?;
+        let refs_json = serde_json::to_string(headers).map_err(|_| StorageError::Profile)?;
+        let message_id_hash = headers.message_id.as_deref().map(|id| self.hash_msg_id(id));
+        let in_reply_to_hash = headers.in_reply_to.first().map(|id| self.hash_msg_id(id));
+        if let Some(c) = self.cipher {
+            let refs_enc = c.encrypt_str(
+                &crypto::message_aad("references_json", folder_id, uid),
+                &refs_json,
+            )?;
+            self.save.execute(params![
+                row,
+                message_id_hash,
+                in_reply_to_hash,
+                refs_enc,
+                key,
+                subject_hash
+            ])?;
+        } else {
+            self.save.execute(params![
+                row,
+                message_id_hash,
+                in_reply_to_hash,
+                refs_json,
+                key,
+                subject_hash
+            ])?;
+        }
         Ok(())
     }
 }
@@ -222,18 +273,24 @@ impl Storage {
         limit: u32,
     ) -> Result<Vec<InboxItem>> {
         let account = account.to_owned();
-        self.call(move|db|{
-            let mut stmt=db.prepare("SELECT m.id,m.uid,m.date,m.subject,m.sender_name,m.sender_address,m.seen,m.starred,
-                m.readable_text IS NOT NULL,coalesce(substr(m.readable_text,1,240),''),f.account_id,f.id
-                FROM messages m JOIN folders f ON f.id=m.folder_id
-                WHERE f.account_id=?1 AND (m.id=?2 OR m.thread_id =(
-                    SELECT origin.thread_id FROM messages origin JOIN folders own ON own.id=origin.folder_id
-                    WHERE origin.id=?2 AND own.account_id=?1))
-                ORDER BY m.date DESC,m.id DESC LIMIT ?3 OFFSET ?4")?;
-            Ok(stmt.query_map(params![account,message,limit.min(500),offset],|r| Ok(InboxItem{
-                account_id:r.get(10)?,folder_id:r.get(11)?,header:header(r)?,thread_count:1,
-            }))?.collect::<rusqlite::Result<_>>()?)
-        }).await
+        self.call_ctx(move |ctx| {
+            let mut stmt = ctx.db.prepare(
+                "SELECT m.id,m.uid,m.date,m.subject,m.sender_name,m.sender_address,m.seen,m.starred,
+                 m.readable_text,f.account_id,f.id
+                 FROM messages m JOIN folders f ON f.id=m.folder_id
+                 WHERE f.account_id=?1 AND (m.id=?2 OR m.thread_id =(
+                     SELECT origin.thread_id FROM messages origin JOIN folders own ON own.id=origin.folder_id
+                     WHERE origin.id=?2 AND own.account_id=?1))
+                 ORDER BY m.date DESC,m.id DESC LIMIT ?3 OFFSET ?4",
+            )?;
+            let mut rows = stmt.query(params![account, message, limit.min(500), offset])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(super::decrypt_inbox_item(&ctx.cipher, row, 1)?);
+            }
+            Ok(out)
+        })
+        .await
     }
 }
 
@@ -356,12 +413,30 @@ mod tests {
         );
         // With tied timestamps the highest row ID wins. Fetch its own preview
         // even when the remaining rows only match via a body search.
-        db.call(|db| {
-            db.execute(
-                "UPDATE messages SET date=42, thread_id='shared', readable_text='100% '||id
-                 WHERE folder_id IN ('a-in','b-in')",
-                [],
+        db.call_ctx(|ctx| {
+            let rows = {
+                let mut stmt = ctx.db.prepare(
+                    "SELECT id, folder_id, uid FROM messages WHERE folder_id IN ('a-in','b-in')",
+                )?;
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut upd = ctx.db.prepare(
+                "UPDATE messages SET date=42, thread_id='shared', readable_text=?2 WHERE id=?1",
             )?;
+            for (id, folder_id, uid) in rows {
+                let text = ctx.cipher.encrypt_str(
+                    &crypto::message_aad("readable_text", &folder_id, uid),
+                    &format!("100% {id}"),
+                )?;
+                upd.execute(params![id, text])?;
+            }
             Ok(())
         })
         .await

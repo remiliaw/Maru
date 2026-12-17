@@ -52,18 +52,20 @@ impl Drop for Listener {
 }
 
 pub fn start(directory: &Path, uri: Option<&str>) -> Result<Startup> {
-    fs::create_dir_all(directory)?;
+    mail_core::storage::ensure_private_directory(directory)?;
+    let lock_path = directory.join("instance.lock");
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(directory.join("instance.lock"))?;
+        .open(&lock_path)?;
     let rendezvous = directory.join("instance.endpoint");
     let deadline = Instant::now() + TIMEOUT;
     loop {
         match lock.try_lock() {
             Ok(()) => {
+                mail_core::storage::harden_private_file(&lock_path)?;
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
                 let mut nonce = [0; NONCE_LEN];
                 getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("生成实例密钥失败"))?;
@@ -88,6 +90,8 @@ pub fn start(directory: &Path, uri: Option<&str>) -> Result<Startup> {
                 let mut file = options.open(&primary.rendezvous)?;
                 file.write_all(&primary.listener.local_addr()?.port().to_le_bytes())?;
                 file.write_all(&nonce)?;
+                drop(file);
+                mail_core::storage::harden_private_file(&primary.rendezvous)?;
                 return Ok(Startup::Primary(primary));
             }
             Err(std::fs::TryLockError::WouldBlock) => {

@@ -11,18 +11,23 @@ use anyhow::{Context, Result, ensure};
 use chrono::DateTime;
 use mail_core::{
     AccountConfig, BackendEvent, Folder, OAuthPhase, OAuthProvider, ServiceError, SyncStatus,
+    attachments::{AttachmentAssessment, OriginMark, SavedAttachment, display_filename},
     credentials::{AuthMethod, CredentialStore, Secret},
     imap_client::{FolderKind, ImapClient},
     oauth::Grant,
     parser::{
-        HtmlExports, InlineImage, MailLink, ParsedAttachment, ParsedMail, RemotePicture,
-        SessionPictures, prepare_reader,
+        BudgetReason, HtmlExports, InlineImage, MailLink, ParsedAttachment, ParsedMail,
+        RemotePicture, SessionPictures, prepare_reader_with_budget,
+    },
+    security::{
+        AuthAssessment, AuthVerdict, SenderAssessment, TrustBoundary, evaluate_authentication,
+        sanitize_subject,
     },
     smtp_client::{
         MailOptions, OutgoingAttachment, PlainTextMail, attachment_total,
         prepare_mail_with_options, send_prepared,
     },
-    storage::{CachedHeader, DesktopKey, DraftSlot, InboxItem, Storage},
+    storage::{CachedHeader, DesktopKey, DraftSlot, InboxItem, RETENTION_PRESETS, Storage},
     sync::{BatchAction, BatchResult, MAX_BATCH, SyncEngine, SyncError},
 };
 use serde::{Deserialize, Serialize};
@@ -33,8 +38,9 @@ use tokio::{
 };
 
 use crate::{
-    AccountForm, AccountRow, AppWindow, AttachmentRow, DraftForm, FolderRow, MailRow, OutboxRow,
-    Reading, account, files, poll::PollSchedule,
+    AccountForm, AccountRow, AppWindow, AttachmentConfirm, AttachmentRow, CachePrivacyInfo,
+    DraftForm, FolderRow, LinkConfirm, MailRow, OutboxRow, Reading, account, files,
+    poll::PollSchedule,
 };
 
 mod accounts;
@@ -105,6 +111,11 @@ pub enum BackendCommand {
     AddAttachments,
     RemoveAttachment(usize),
     SaveAttachment(i64, u32),
+    ConfirmSaveAttachment,
+    CancelSaveAttachment,
+    ShowCachePrivacy,
+    SetCacheRetention(u32),
+    ClearLocalCache,
 }
 
 enum Completion {
@@ -139,7 +150,8 @@ enum Completion {
         pictures: Arc<Vec<RemotePicture>>,
     },
     Picked(Result<Vec<OutgoingAttachment>>),
-    Downloaded(Result<Option<PathBuf>>),
+    Downloaded(Result<Option<SavedAttachment>>),
+    CacheCleared(Result<()>),
 }
 
 const PAGE: u32 = 80;
@@ -150,6 +162,14 @@ struct RenderedMail {
     mail: ParsedMail,
     links: Vec<MailLink>,
     history: Vec<InboxItem>,
+    sender_assessment: SenderAssessment,
+    auth_assessment: AuthAssessment,
+    sender_known: bool,
+    subject_had_bidi: bool,
+    force_plain_text: bool,
+    degradation_notice: String,
+    budget_notice: String,
+    used_image_pixels: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -245,10 +265,14 @@ struct ComposeState {
 /// The reading pane owns its text. The worker keeps only what its actions need.
 struct OpenedActions {
     layout: Arc<mail_core::parser::LayoutMarkup>,
+    force_plain_text: bool,
     has_rich_html: bool,
     attachments: Vec<ParsedAttachment>,
     sender_address: Option<String>,
     reply_address: Option<String>,
+    sender_assessment: SenderAssessment,
+    auth_assessment: AuthAssessment,
+    sender_known: bool,
     subject: Option<String>,
     message_id: Option<String>,
     thread: mail_core::mail_headers::ThreadHeaders,
@@ -312,17 +336,21 @@ struct Backend {
     exports: Arc<Mutex<HtmlExports>>,
     exporting: bool,
     file_busy: bool,
+    cache_busy: bool,
+    pending_attachment: Option<(i64, u32)>,
     poll: PollSchedule,
     accounts: mail_core::scheduler::AccountScheduler,
     discover_on_poll: bool,
     next_delivery: tokio::time::Instant,
+    last_retention_prune: tokio::time::Instant,
 }
 
 pub async fn run(ui: slint::Weak<AppWindow>, commands: mpsc::Receiver<BackendCommand>) {
     post(&ui, |window| window.set_account_form(account::form(None)));
     let result = async {
         let dir = data_directory()?;
-        std::fs::create_dir_all(&dir).context("无法创建邮箱数据目录")?;
+        mail_core::storage::ensure_private_directory(&dir)
+            .context("无法创建并保护邮箱数据目录权限")?;
         Storage::open(dir.join("mail.sqlite"))
             .await
             .context("无法打开本地邮箱")
@@ -332,8 +360,10 @@ pub async fn run(ui: slint::Weak<AppWindow>, commands: mpsc::Receiver<BackendCom
     let (db, oauth_env_file) = match result {
         Ok(opened) => opened,
         Err(error) => {
+            let message = format!("{error:#}");
             post(&ui, move |window| {
-                window.set_status(format!("{error:#}").into())
+                window.set_status(message.clone().into());
+                window.set_read_error(message.into());
             });
             return;
         }
@@ -405,10 +435,13 @@ pub(super) async fn run_with_storage(
         exports: Arc::new(Mutex::default()),
         exporting: false,
         file_busy: false,
+        cache_busy: false,
+        pending_attachment: None,
         poll,
         accounts,
         discover_on_poll: true,
         next_delivery: tokio::time::Instant::now(),
+        last_retention_prune: tokio::time::Instant::now(),
     };
     if let Err(error) = backend.restore().await {
         backend.status(format!("无法恢复账号：{error:#}"));
@@ -451,6 +484,14 @@ pub(super) async fn run_with_storage(
                 if let Err(error) = backend.flush_draft().await { backend.status(format!("草稿保存失败：{error:#}")); }
                 backend.start_delivery().await;
                 last_check = tokio::time::Instant::now();
+                if last_check.duration_since(backend.last_retention_prune) >= Duration::from_secs(3600) {
+                    backend.last_retention_prune = last_check;
+                    if let Ok(pruned) = backend.db.prune_expired_cache().await
+                        && pruned > 0
+                    {
+                        backend.refresh_or_status().await;
+                    }
+                }
                 if backend.poll.is_due(last_check, SystemTime::now()) {
                     backend.start_sync(backend.discover_on_poll);
                 }
@@ -551,22 +592,48 @@ fn display_date(date: i64, format: &str) -> String {
         .map_or_else(String::new, |date| date.format(format).to_string())
 }
 
-fn sender(header: &CachedHeader) -> &str {
-    if !header.sender_name.is_empty() {
-        &header.sender_name
-    } else if !header.sender_address.is_empty() {
-        &header.sender_address
+fn sender(header: &CachedHeader) -> String {
+    let raw_name = (!header.sender_name.is_empty()).then_some(header.sender_name.as_str());
+    let raw_addr = (!header.sender_address.is_empty()).then_some(header.sender_address.as_str());
+    SenderAssessment::assess(raw_name, raw_addr, None).list_label
+}
+
+fn subject(header: &CachedHeader) -> String {
+    let (clean, _) = sanitize_subject(&header.subject);
+    if clean.is_empty() {
+        "（无主题）".into()
     } else {
-        "未知发件人"
+        clean
     }
 }
 
-fn subject(header: &CachedHeader) -> &str {
-    if header.subject.trim().is_empty() {
-        "（无主题）"
-    } else {
-        &header.subject
+fn build_reading_security(
+    sender_assessment: &SenderAssessment,
+    auth_assessment: &AuthAssessment,
+    subject_had_bidi: bool,
+) -> (String, i32, String, bool) {
+    let mut banners = sender_assessment.warning_messages();
+    if let Some(detail) = &auth_assessment.warning_detail {
+        banners.push(detail.clone());
     }
+    if subject_had_bidi {
+        banners.push("邮件主题中包含隐藏或方向控制字符（BiDi/RLO），已强制净化。".into());
+    }
+    let auth_level = match auth_assessment.verdict {
+        AuthVerdict::Unverified => 0,
+        AuthVerdict::Verified => 1,
+        AuthVerdict::Warning => 2,
+        AuthVerdict::Failed => 3,
+    };
+    let high_risk = sender_assessment.is_high_risk()
+        || auth_assessment.verdict == AuthVerdict::Failed
+        || subject_had_bidi;
+    (
+        auth_assessment.summary_label.clone(),
+        auth_level,
+        banners.join("\n"),
+        high_risk,
+    )
 }
 
 impl Backend {
@@ -637,6 +704,17 @@ impl Backend {
             }
             BackendCommand::ModalChanged(modal) => {
                 self.modal = modal;
+                if modal != 5 {
+                    self.approved_link = None;
+                }
+                if modal != 7 {
+                    self.pending_attachment = None;
+                }
+                if modal != 2 {
+                    post(&self.ui, |window| {
+                        window.set_reply_notice(Default::default())
+                    });
+                }
                 if modal == 0 {
                     self.next_mailto(false).await;
                 }
@@ -844,19 +922,92 @@ impl Backend {
             BackendCommand::SaveAttachment(id, part)
                 if !self.file_busy && self.selection == Some(id) =>
             {
-                if let Some(engine) = self.selection_engine()
-                    && let Some(item) = self.opened.as_ref().and_then(|mail| {
-                        mail.attachments
-                            .iter()
-                            .find(|item| item.content_index == part)
-                    })
-                {
-                    let filename = item.filename.clone().unwrap_or_default();
-                    self.set_file_busy(true);
-                    self.tasks.spawn(async move {
-                        Completion::Downloaded(files::save_file(engine, id, part, filename).await)
-                    });
+                if let Some(item) = self.opened.as_ref().and_then(|mail| {
+                    mail.attachments
+                        .iter()
+                        .find(|item| item.content_index == part)
+                }) {
+                    let assessment =
+                        AttachmentAssessment::assess(item.filename.as_deref(), &item.mime_type);
+                    if assessment.requires_confirmation() {
+                        self.pending_attachment = Some((id, part));
+                        let (sender_notice, sender_high_risk) = if let Some(opened) = &self.opened {
+                            let mut notes = Vec::new();
+                            let mut high = false;
+                            if opened.sender_assessment.is_high_risk()
+                                || opened.auth_assessment.verdict == AuthVerdict::Failed
+                            {
+                                high = true;
+                                notes.extend(opened.sender_assessment.warning_messages());
+                                if let Some(detail) = &opened.auth_assessment.warning_detail {
+                                    notes.push(detail.clone());
+                                }
+                                if !opened.sender_known {
+                                    notes.push("发件人不在当前账号的本地历史往来记录中。".into());
+                                }
+                            } else if !opened.sender_known {
+                                notes.push("此邮件来自本地无往来记录的陌生发件人，请先核实发件人身份再保存或打开附件。".into());
+                            } else if opened.sender_assessment.has_warnings()
+                                || opened.auth_assessment.verdict == AuthVerdict::Warning
+                            {
+                                notes.extend(opened.sender_assessment.warning_messages());
+                                if let Some(detail) = &opened.auth_assessment.warning_detail {
+                                    notes.push(detail.clone());
+                                }
+                            }
+                            if notes.is_empty() {
+                                (String::new(), false)
+                            } else {
+                                (format!("发件人风险提示：{}", notes.join(" ")), high)
+                            }
+                        } else {
+                            (String::new(), false)
+                        };
+                        let confirm = AttachmentConfirm {
+                            filename: assessment.display_name.as_str().into(),
+                            extension: assessment
+                                .real_extension
+                                .as_deref()
+                                .unwrap_or_default()
+                                .into(),
+                            mime_type: item.mime_type.as_str().into(),
+                            size: attachment_size(item).into(),
+                            risk_label: assessment.badge_label().into(),
+                            high_risk: assessment.is_high_risk(),
+                            reasons: assessment.warning_messages().join("\n").into(),
+                            sender_notice: sender_notice.into(),
+                            sender_high_risk,
+                        };
+                        post(&self.ui, move |window| {
+                            window.set_attachment_confirm(confirm);
+                            window.set_modal(7);
+                        });
+                    } else {
+                        self.start_save_attachment(id, part);
+                    }
                 }
+            }
+            BackendCommand::ConfirmSaveAttachment => {
+                if let Some((id, part)) = self.pending_attachment.take()
+                    && !self.file_busy
+                    && self.selection == Some(id)
+                {
+                    self.start_save_attachment(id, part);
+                }
+            }
+            BackendCommand::CancelSaveAttachment => {
+                self.pending_attachment = None;
+            }
+            BackendCommand::ShowCachePrivacy => {
+                if let Err(error) = self.publish_cache_privacy(true).await {
+                    self.status(format!("无法读取本地缓存信息：{error:#}"));
+                }
+            }
+            BackendCommand::SetCacheRetention(days) => {
+                self.set_cache_retention(days).await;
+            }
+            BackendCommand::ClearLocalCache => {
+                self.start_clear_local_cache().await;
             }
             BackendCommand::AddAttachments
             | BackendCommand::RemoveAttachment(_)
@@ -959,7 +1110,17 @@ impl Backend {
                             mail,
                             links,
                             history,
+                            sender_assessment,
+                            auth_assessment,
+                            sender_known,
+                            subject_had_bidi,
+                            force_plain_text,
+                            degradation_notice,
+                            budget_notice,
+                            used_image_pixels,
                         } = rendered;
+                        self.picture_cache =
+                            Arc::new(SessionPictures::with_used_pixels(used_image_pixels));
                         let images = Arc::new(mail.inline_images);
                         let mut seen = HashSet::new();
                         let remote_urls: Vec<_> = markup
@@ -992,20 +1153,57 @@ impl Backend {
                         let attachments = mail
                             .attachments
                             .iter()
-                            .map(|item| AttachmentRow {
-                                name: item.filename.as_deref().unwrap_or("未命名附件").into(),
-                                id: item.content_index.to_string().into(),
-                                detail: format!("{}  ·  {}", item.mime_type, attachment_size(item))
+                            .map(|item| {
+                                let assessment = AttachmentAssessment::assess(
+                                    item.filename.as_deref(),
+                                    &item.mime_type,
+                                );
+                                let risk_level = if assessment.is_high_risk() {
+                                    2
+                                } else if assessment.requires_confirmation() {
+                                    1
+                                } else {
+                                    0
+                                };
+                                AttachmentRow {
+                                    name: assessment.display_name.as_str().into(),
+                                    id: item.content_index.to_string().into(),
+                                    detail: format!(
+                                        "{}  ·  {}",
+                                        item.mime_type,
+                                        attachment_size(item)
+                                    )
                                     .into(),
+                                    risk_label: assessment.badge_label().into(),
+                                    risk_level,
+                                }
                             })
                             .collect();
+                        let (auth_label, auth_level, security_banner, security_high_risk) =
+                            build_reading_security(
+                                &sender_assessment,
+                                &auth_assessment,
+                                subject_had_bidi,
+                            );
+                        let clean_subject = mail
+                            .subject
+                            .as_deref()
+                            .map(|s| sanitize_subject(s).0)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "（无主题）".into());
+                        let header_sender = sender_assessment.header_line.clone();
                         self.layout_worker.cancel();
                         self.opened = Some(OpenedActions {
                             layout: Arc::new(markup),
+                            force_plain_text,
                             has_rich_html: rich,
                             attachments: mail.attachments,
-                            sender_address: mail.sender_address,
-                            reply_address: mail.reply_address,
+                            sender_address: (!sender_assessment.address.is_empty())
+                                .then(|| sender_assessment.address.clone()),
+                            reply_address: sender_assessment.reply_address.clone(),
+                            sender_assessment,
+                            auth_assessment,
+                            sender_known,
                             subject: mail.subject,
                             message_id: mail.message_id,
                             thread: mail.thread,
@@ -1017,22 +1215,37 @@ impl Backend {
                             links,
                             text: text.clone(),
                         });
+                        let notice_for_ui = if force_plain_text {
+                            degradation_notice
+                        } else {
+                            String::new()
+                        };
                         post(&self.ui, move |window| {
                             let mut reading = window.get_reading();
+                            reading.subject = clean_subject.into();
+                            reading.sender = header_sender.into();
                             reading.text = text;
                             reading.recipients = recipients.into();
                             reading.rich = rich;
                             reading.replyable = replyable;
+                            reading.auth_label = auth_label.into();
+                            reading.auth_level = auth_level;
+                            reading.security_banner = security_banner.into();
+                            reading.security_high_risk = security_high_risk;
+                            reading.budget_notice = budget_notice.into();
                             window.set_reading(reading);
+                            window.set_hovered_link(-1);
                             window.set_attachments(model(attachments));
                             window.set_css_width(0.);
                             window.set_css_height(0.);
                             window.set_page_regions(Default::default());
                             window.set_page_strips(Default::default());
-                            window.set_render_notice(Default::default());
+                            window.set_render_notice(notice_for_ui.into());
                             window.set_remote_images_remaining(remaining);
                         });
-                        self.reflow();
+                        if !force_plain_text {
+                            self.reflow();
+                        }
                         self.publish_reading_tools();
                         if cache_hit {
                             match self.selection_update().await {
@@ -1109,14 +1322,23 @@ impl Backend {
             Completion::Downloaded(result) => {
                 self.set_file_busy(false);
                 match result {
-                    Ok(Some(path)) => self.status(format!(
-                        "附件已保存 · {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    )),
+                    Ok(Some(saved)) => {
+                        let name = saved.path.file_name().unwrap_or_default().to_string_lossy();
+                        let message = match saved.origin_mark {
+                            OriginMark::UnsupportedFilesystem => format!(
+                                "附件已保存 · {name}（目标文件系统不支持 Windows 来源标记）"
+                            ),
+                            OriginMark::WindowsMotw | OriginMark::NotApplicable => {
+                                format!("附件已保存 · {name}")
+                            }
+                        };
+                        self.status(message);
+                    }
                     Ok(None) => {}
                     Err(error) => self.status(format!("无法保存附件：{error:#}")),
                 }
             }
+            Completion::CacheCleared(result) => self.finish_clear_local_cache(result).await,
         }
     }
 
@@ -1133,10 +1355,19 @@ impl Backend {
         self.history_more = false;
         self.history_offset = 0;
         self.approved_link = None;
+        self.pending_attachment = None;
         self.reading_session = Arc::new(());
         self.picture_cache = Arc::default();
         self.remote_loading = false;
         post(&self.ui, |window| {
+            if matches!(window.get_modal(), 5 | 7) {
+                window.set_modal(0);
+            }
+            window.set_link_confirm(LinkConfirm::default());
+            window.set_link_host(Default::default());
+            window.set_link_url(Default::default());
+            window.set_hovered_link(-1);
+            window.set_attachment_confirm(AttachmentConfirm::default());
             window.set_reading(Reading::default());
             window.set_css_width(0.);
             window.set_css_height(0.);
@@ -1169,13 +1400,35 @@ impl Backend {
     }
 
     fn preview(header: &CachedHeader) -> Reading {
+        let raw_name = (!header.sender_name.is_empty()).then_some(header.sender_name.as_str());
+        let raw_addr =
+            (!header.sender_address.is_empty()).then_some(header.sender_address.as_str());
+        let assessment = SenderAssessment::assess(raw_name, raw_addr, None);
+        let (clean_subject, subject_had_bidi) = sanitize_subject(&header.subject);
+        let subject = if clean_subject.is_empty() {
+            "（无主题）".into()
+        } else {
+            clean_subject
+        };
+        let (_, _, security_banner, security_high_risk) =
+            build_reading_security(&assessment, &AuthAssessment::unverified(), subject_had_bidi);
         Reading {
             id: header.id.to_string().into(),
-            subject: subject(header).into(),
-            sender: sender(header).into(),
+            subject: subject.into(),
+            sender: assessment.header_line.into(),
             date: display_date(header.date, "%Y/%m/%d %H:%M UTC").into(),
+            security_banner: security_banner.into(),
+            security_high_risk,
             ..Reading::default()
         }
+    }
+
+    fn trust_boundary(&self, account: &str) -> TrustBoundary {
+        self.profiles
+            .iter()
+            .find(|(cfg, _)| cfg.id == account)
+            .map(|(cfg, _)| TrustBoundary::from_account(cfg))
+            .unwrap_or_default()
     }
 
     fn open_known(&mut self, owner: (String, String), reading: Reading, id: i64, unread: bool) {
@@ -1184,6 +1437,7 @@ impl Backend {
             return;
         };
         let account = owner.0.clone();
+        let boundary = self.trust_boundary(&account);
         self.clear_open();
         self.selection_owner = Some(owner);
         self.selection = Some(id);
@@ -1198,7 +1452,7 @@ impl Backend {
         self.open_task = Some(self.tasks.spawn(async move {
             let result = async {
                 let opened = engine.open_message_with_status(id).await?;
-                render_mail(&db, &account, id, opened, session.clone()).await
+                render_mail(&db, &account, id, opened, boundary, session.clone()).await
             }
             .await;
             Completion::Opened {
@@ -1216,6 +1470,7 @@ impl Backend {
         let Some(engine) = self.selection_engine() else {
             return;
         };
+        let boundary = self.trust_boundary(&account);
         let db = self.db.clone();
         let session = Arc::downgrade(&self.reading_session);
         self.open_task = Some(self.tasks.spawn(async move {
@@ -1225,7 +1480,7 @@ impl Backend {
                     mail,
                     cache_hit: false,
                 };
-                render_mail(&db, &account, id, opened, session.clone()).await
+                render_mail(&db, &account, id, opened, boundary, session.clone()).await
             }
             .await;
             match result {
@@ -1493,6 +1748,10 @@ impl Backend {
     }
 
     fn compose(&mut self) {
+        self.compose_with_notice(None);
+    }
+
+    fn compose_with_notice(&mut self, reply_notice: Option<String>) {
         self.modal = 2;
         let Some(active) = &self.composer else { return };
         let form = DraftForm::from(&active.draft);
@@ -1507,6 +1766,7 @@ impl Backend {
         post(&self.ui, move |window| {
             window.set_sender_index(index);
             window.set_draft(form);
+            window.set_reply_notice(reply_notice.unwrap_or_default().into());
             window.set_send_notice(if pending {
                 "上一次投递结果未知。请确认是否已送达后再发送。".into()
             } else {
@@ -1526,7 +1786,16 @@ impl Backend {
             .reply_address
             .as_deref()
             .or(mail.sender_address.as_deref());
-        let title = mail.subject.as_deref().unwrap_or_default();
+        let reply_notice = if mode != 2 {
+            mail.sender_assessment.compose_reply_notice()
+        } else {
+            None
+        };
+        let title = mail
+            .subject
+            .as_deref()
+            .map(|s| sanitize_subject(s).0)
+            .unwrap_or_default();
         let mut draft = Draft {
             sender_id: active.owner.clone(),
             ..Draft::default()
@@ -1536,15 +1805,13 @@ impl Backend {
                 .get(..4)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fwd:"))
             {
-                title.into()
+                title.clone()
             } else {
                 format!("Fwd: {title}")
             };
             draft.body = format!(
                 "\n\n---------- 转发邮件 ----------\n发件人：{}\n主题：{}\n\n{}",
-                mail.sender_address.as_deref().unwrap_or_default(),
-                title,
-                mail.text
+                mail.sender_assessment.header_line, title, mail.text
             );
             draft.forward = Some(ForwardSource {
                 account: active.owner.clone(),
@@ -1574,7 +1841,7 @@ impl Backend {
                 .get(..3)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("re:"))
             {
-                title.into()
+                title
             } else {
                 format!("Re: {title}")
             };
@@ -1606,7 +1873,7 @@ impl Backend {
             active.draft = draft;
         }
         active.draft_dirty = true;
-        self.compose();
+        self.compose_with_notice(reply_notice);
     }
 
     async fn flush_draft(&mut self) -> Result<()> {
@@ -1963,6 +2230,22 @@ impl Backend {
         post(&self.ui, move |window| window.set_file_busy(busy));
     }
 
+    fn start_save_attachment(&mut self, id: i64, part: u32) {
+        if let Some(engine) = self.selection_engine()
+            && let Some(item) = self.opened.as_ref().and_then(|mail| {
+                mail.attachments
+                    .iter()
+                    .find(|item| item.content_index == part)
+            })
+        {
+            let filename = item.filename.clone().unwrap_or_default();
+            self.set_file_busy(true);
+            self.tasks.spawn(async move {
+                Completion::Downloaded(files::save_file(engine, id, part, filename).await)
+            });
+        }
+    }
+
     fn add_attachments(&mut self, files: Vec<OutgoingAttachment>) -> Result<()> {
         let active = self.composer.as_mut().context("请先配置邮箱账号")?;
         let mut updated = active.draft.attachments.clone();
@@ -1997,13 +2280,17 @@ impl Backend {
                 id: Default::default(),
                 name: file.filename().into(),
                 detail: files::size_label(file.size_bytes).into(),
+                risk_label: Default::default(),
+                risk_level: 0,
             })
             .collect();
         if let Some(source) = &active.draft.forward {
             rows.extend(source.attachments.iter().map(|item| AttachmentRow {
                 id: Default::default(),
-                name: item.filename.as_deref().unwrap_or("原邮件附件").into(),
+                name: display_filename(item.filename.as_deref()).into(),
                 detail: format!("原邮件 · {}", attachment_size(item)).into(),
+                risk_label: Default::default(),
+                risk_level: 0,
             }));
         }
         let total = attachment_total(&active.draft.attachments).map_or_else(
@@ -2023,6 +2310,119 @@ impl Backend {
             window.set_attachment_total(total.into());
         });
     }
+
+    async fn publish_cache_privacy(&self, open_modal: bool) -> Result<()> {
+        let summary = self.db.cache_summary().await?;
+        let (days, env_override) = self.db.cache_retention_days().await?;
+        let retention_index = RETENTION_PRESETS
+            .iter()
+            .position(|&preset| preset == days)
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(0);
+        let summary_text = format!(
+            "已缓存 {} 封邮件头，其中 {} 封含离线正文/内嵌图片（约 {}）。",
+            summary.message_count,
+            summary.body_count,
+            files::size_label(summary.body_bytes)
+        );
+        let preserve_note = format!(
+            "将保留：全部账号配置、系统凭据、数据库加密密钥，以及当前 {} 份草稿与 {} 项待发送/待确认发件箱任务。",
+            summary.draft_count, summary.pending_outbox_count
+        );
+        let info = CachePrivacyInfo {
+            retention_index,
+            env_override,
+            env_days: i32::try_from(days).unwrap_or(i32::MAX),
+            summary: summary_text.into(),
+            preserve_note: preserve_note.into(),
+        };
+        post(&self.ui, move |window| {
+            window.set_cache_privacy(info);
+            if open_modal {
+                window.set_modal(8);
+            }
+        });
+        Ok(())
+    }
+
+    async fn set_cache_retention(&mut self, days: u32) {
+        match self.db.set_cache_retention_days(days).await {
+            Ok(pruned) => {
+                let _ = self.publish_cache_privacy(false).await;
+                if pruned > 0 {
+                    self.refresh_or_status().await;
+                    self.status(format!("已清理 {pruned} 封超期邮件的本地正文缓存"));
+                } else if days == 0 {
+                    self.status("已设为不限正文缓存保留期限");
+                } else {
+                    self.status(format!("已设置正文缓存保留 {days} 天"));
+                }
+            }
+            Err(error) => self.status(format!("保存缓存保留期限失败：{error:#}")),
+        }
+    }
+
+    async fn start_clear_local_cache(&mut self) {
+        if self.cache_busy {
+            return;
+        }
+        if self.sending || self.mutating || self.file_busy || self.login.is_some() {
+            post(&self.ui, |window| window.set_cache_busy(false));
+            self.status("请等待当前收发或文件操作完成后再清除缓存");
+            return;
+        }
+        if let Err(error) = self.flush_draft().await {
+            post(&self.ui, |window| window.set_cache_busy(false));
+            self.status(format!("草稿保存失败，已取消清除缓存：{error:#}"));
+            return;
+        }
+        self.cache_busy = true;
+        self.reset_view_tasks().await;
+        self.batch_selection.clear();
+        self.folders.clear();
+        self.folder.clear();
+        self.offset = 0;
+        self.discover_on_poll = true;
+        let db = self.db.clone();
+        self.tasks.spawn(async move {
+            Completion::CacheCleared(db.clear_local_cache().await.map_err(Into::into))
+        });
+    }
+
+    async fn finish_clear_local_cache(&mut self, result: Result<()>) {
+        self.cache_busy = false;
+        post(&self.ui, |window| window.set_cache_busy(false));
+        match result {
+            Ok(()) => {
+                if let Some(active) = &mut self.active {
+                    active.trash = None;
+                    let inbox = folder_id(&active.config.id, "INBOX");
+                    if let Err(error) = self
+                        .db
+                        .save_folder(Folder {
+                            id: inbox.clone(),
+                            account_id: active.config.id.clone(),
+                            display_name: "收件箱".into(),
+                            remote_name: "INBOX".into(),
+                        })
+                        .await
+                    {
+                        self.status(format!("重建收件箱索引失败：{error:#}"));
+                    } else {
+                        self.folder = inbox;
+                    }
+                }
+                self.refresh_or_status().await;
+                self.update_outbox().await;
+                let _ = self.publish_cache_privacy(false).await;
+                post(&self.ui, |window| window.set_modal(0));
+                self.status("已安全清除全部本地缓存，下次同步将重新拉取邮件");
+            }
+            Err(error) => {
+                self.status(format!("清除本地缓存失败：{error:#}"));
+            }
+        }
+    }
 }
 
 async fn render_mail(
@@ -2030,27 +2430,83 @@ async fn render_mail(
     account: &str,
     id: i64,
     opened: mail_core::sync::OpenedMail,
+    boundary: TrustBoundary,
     session: Weak<()>,
 ) -> Result<RenderedMail> {
     let history = db
         .conversation_history(account, id, 0, reading_tools::HISTORY_PAGE as u32 + 1)
         .await?;
+    let sender_known = db
+        .is_known_sender(account, opened.mail.sender_address.as_deref().unwrap_or(""))
+        .await?;
     tokio::task::spawn_blocking(move || {
         ensure!(session.strong_count() != 0, "阅读会话已结束");
         let mail_core::sync::OpenedMail { mail, cache_hit } = opened;
-        let (links, markup) = prepare_reader(
+        let sender_assessment = SenderAssessment::assess(
+            mail.sender_name.as_deref(),
+            mail.sender_address.as_deref(),
+            mail.reply_address.as_deref(),
+        );
+        let auth_assessment = evaluate_authentication(
+            mail.auth_trace.as_ref(),
+            &boundary,
+            (!sender_assessment.address.is_empty()).then_some(sender_assessment.address.as_str()),
+        );
+        let subject_had_bidi = mail
+            .subject
+            .as_deref()
+            .is_some_and(|s| sanitize_subject(s).1);
+        let prep = prepare_reader_with_budget(
             mail.plain_text.as_deref(),
             mail.html.as_deref(),
             &mail.inline_images,
         );
-        let markup = markup
-            .unwrap_or_else(|| mail_core::parser::LayoutMarkup::plain_text(&mail.readable_text));
+        let inline_pixels: u64 = mail
+            .inline_images
+            .iter()
+            .map(|img| {
+                let (w, h) = img.intrinsic_size();
+                u64::from(w) * u64::from(h)
+            })
+            .sum();
+        let used_image_pixels = inline_pixels.saturating_add(prep.svg_pixels);
+        let primary = match (mail.budget_degradation, prep.degradation) {
+            (Some(a), Some(b)) => {
+                if a.forces_plain_text() || !b.forces_plain_text() {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            }
+            (a, b) => a.or(b),
+        };
+        let force_plain_text = primary.is_some_and(BudgetReason::forces_plain_text);
+        let (degradation_notice, budget_notice) = match primary {
+            Some(reason) if reason.forces_plain_text() => (reason.user_notice(), String::new()),
+            Some(reason) => (String::new(), reason.user_notice()),
+            None => (String::new(), String::new()),
+        };
+        let links = prep.links;
+        let markup = if force_plain_text {
+            mail_core::parser::LayoutMarkup::plain_text(&mail.readable_text)
+        } else {
+            prep.markup
+                .unwrap_or_else(|| mail_core::parser::LayoutMarkup::plain_text(&mail.readable_text))
+        };
         Ok(RenderedMail {
             cache_hit,
             markup,
             mail,
             links,
             history,
+            sender_assessment,
+            auth_assessment,
+            sender_known,
+            subject_had_bidi,
+            force_plain_text,
+            degradation_notice,
+            budget_notice,
+            used_image_pixels,
         })
     })
     .await?

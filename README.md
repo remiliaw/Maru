@@ -63,4 +63,4 @@ Maru 目前主要在 **Windows 11 x64** 上开发和测试。macOS 和 Linux 版
 
 Maru 使用 Rust 和 Slint 开发，邮件排版由 Ultralight 负责。
 
-[构建与配置](docs/guide.md) · [开发计划](PLAN.md) · [反馈问题](https://github.com/remiliaw/Maru/issues)
+[构建与配置](docs/guide.md) · [安全架构](docs/security.md) · [开发计划](PLAN.md) · [反馈问题](https://github.com/remiliaw/Maru/issues)

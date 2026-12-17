@@ -6,7 +6,12 @@ export global AppStyle {
     out property <color> selection: dark ? #30313A : #E9EBF0;
     out property <brush> outline: Palette.foreground.with-alpha(0.16);
     out property <brush> divider: Palette.foreground.with-alpha(0.11);
+    out property <color> warning: dark ? #F2C97D : #8A5300;
     out property <color> danger: dark ? #FFABAA : #9C2626;
+    out property <color> success: dark ? #8FD694 : #107C10;
+    out property <color> danger-bg: dark ? #3D1F1F : #FDE7E9;
+    out property <color> warning-bg: dark ? #3B2E17 : #FFF4CE;
+    out property <color> hover-bar-bg: dark ? #2A2A2D : #F3F3F3;
 }
 
 export component Caption inherits Text {

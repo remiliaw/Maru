@@ -10,11 +10,13 @@ default = ["mail-services"]
 mail-protocols = [
     "dep:async-imap", "dep:base64", "dep:keyring",
     "dep:lettre", "dep:pulldown-cmark", "dep:log", "dep:mail-parser", "dep:url", "dep:tokio", "dep:tokio-native-tls",
+    "dep:zeroize",
 ]
 mail-services = [
     "mail-protocols", "dep:ammonia", "dep:html5ever", "dep:markup5ever_rcdom",
     "dep:open", "dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:sha2",
     "dep:ureq", "dep:serde_json", "dep:image", "dep:percent-encoding", "dep:dotenvy", "dep:windows-sys", "dep:cssparser", "dep:resvg",
+    "dep:openssl",
 ]
 
 [dependencies]
@@ -37,26 +39,28 @@ markup5ever_rcdom = { version = "=0.40.1", optional = true }
 open = { workspace = true, optional = true }
 rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
 getrandom = { version = "=0.4.3", optional = true }
-sha2 = { version = "=0.11.2", default-features = false, optional = true }
+sha2 = { version = "=0.11.3", default-features = false, optional = true }
 ureq = { version = "=3.5.2", default-features = false, features = ["native-tls-no-default"], optional = true }
 url = { version = "=2.5.9", optional = true }
-serde_json = { version = "=1.0.154", optional = true }
+serde_json = { version = "=1.0.157", optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tempfile = { version = "=3.27.0", optional = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "macros"], optional = true }
 tokio-native-tls = { workspace = true, optional = true }
+zeroize = { version = "=1.9.2", optional = true }
 
 [dev-dependencies]
 dotenvy = "=0.15.7"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { workspace = true, optional = true, features = ["windows-native"] }
-windows-sys = { version = "=0.61.2", optional = true, features = ["Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.61.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_Urlmon", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true, optional = true, features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { workspace = true, optional = true, features = ["sync-secret-service", "crypto-openssl"] }
+openssl = { version = "=0.10.82", optional = true }

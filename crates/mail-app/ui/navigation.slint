@@ -20,8 +20,10 @@ export component Navigation inherits Rectangle {
     callback settings;
     callback sync;
     callback outbox;
+    callback open-cache-privacy;
     callback tray-changed(bool);
     in property <bool> outbox-open;
+    in property <bool> privacy-open;
     background: Palette.alternate-background;
     property <bool> compact: self.height < 580px;
 
@@ -114,6 +116,11 @@ export component Navigation inherits Rectangle {
             height: 36px; enabled: root.interactive; selected: root.outbox-open; label: "发件箱";
             Text { x: 12px; height: parent.height; text: "发件箱"; vertical-alignment: center; }
             activated => { root.outbox(); }
+        }
+        Selectable {
+            height: 36px; enabled: root.interactive; selected: root.privacy-open; label: "本地缓存与隐私";
+            Text { x: 12px; height: parent.height; text: "本地缓存与隐私"; vertical-alignment: center; }
+            activated => { root.open-cache-privacy(); }
         }
         Rectangle { height: 12px; }
         Rule { height: 1px; }

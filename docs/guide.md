@@ -1,6 +1,6 @@
 # Maru 构建与配置指南
 
-[返回首页](../README.md) · [开发计划](../PLAN.md)
+[返回首页](../README.md) · [安全架构](security.md) · [开发计划](../PLAN.md)
 
 如果你已经拿到了完整的 Windows 程序包，直接运行 `mail-app.exe` 即可。下面的构建步骤适合想从源码运行或修改 Maru 的人。
 
@@ -28,6 +28,8 @@ cargo build --release --locked -p mail-app
 ```
 
 程序会查找同级目录下的 `ultralight/maru-render.exe`。脚本同时复制 SDK 的 DLL、资源和许可文件。调试版可指定 `-Output target/debug/ultralight`。仅运行 Cargo 不会下载 SDK。
+
+Windows 11 上启动 `maru-render.exe` 时，Maru 会自动通过零能力 AppContainer、Job Object（禁派生子进程、384 MiB 内存上限与 UI 隔离）、显式句柄白名单与最小环境块进行隔离，并按需为 `ultralight/` 及其直接 DLL、`assets/resources` 授予非继承的只读/执行权限。请勿将 `ultralight` 目录或其核心文件设为符号链接或目录联接（Junction），否则沙箱会按 fail-closed 原则拒绝启动并回退为纯文本阅读。
 
 也可使用 CMake 3.20+ 和对应平台的 SDK 构建。将输出的整个 `ultralight` 目录复制到客户端可执行文件旁，非 Windows 平台使用文件名 `maru-render`。目前只在 Windows x64 验证过运行效果。
 
@@ -66,6 +68,7 @@ Maru 使用系统浏览器、PKCE 和本机回调。Gmail 的 IMAP 和 SMTP 需�
 | --- | --- |
 | `MARU_DATA_DIR` | 指定本地 SQLite 目录。Windows 默认 `%LOCALAPPDATA%\Maru`，macOS 默认 `~/Library/Application Support/Maru`，Linux 默认 `${XDG_DATA_HOME:-~/.local/share}/maru`。 |
 | `MARU_CACHE_MB` | 正文和内嵌缩略图共用的磁盘缓存上限，默认 256 MiB。 |
+| `MARU_CACHE_DAYS` | 本地离线正文与内嵌缩略图保留天数（`0` 为不限），默认以界面「本地缓存与隐私」设置持久化为准；设置后会按邮件时间自动清理超期正文（不删除账号、草稿和发件箱）。 |
 | `MARU_SYNC_SECONDS` | 成功同步后的轮询间隔，默认 180 秒。接受 1 至 3600 秒。断线后按 5 秒起步、最长 300 秒指数退避，长时间暂停后立即探测。 |
 | `MARU_WINDOWS_APP_ID` | Windows 打包版本可指定已注册的通知应用标识。便携版使用系统自带通知标识，Windows 可能显示 PowerShell 为来源。 |
 
@@ -102,7 +105,11 @@ cargo test -p mail-core --locked large_attachment_stream -- --ignored
 cargo test -p mail-core --release --locked mailbox_100000 -- --ignored --nocapture
 ```
 
-正文、HTML 和内嵌缩略图默认共用 256 MiB 磁盘缓存。启动前可设置进程环境变量 `MARU_CACHE_MB`，例如 PowerShell 中使用 `$env:MARU_CACHE_MB = '512'`。超限时优先移除最久未读的内容，单封超限时仅供本次阅读。回收后的正文需要联网重新打开，也暂时不参与正文搜索。邮件头、标记、附件元数据、草稿、发件箱和已另存的文件均保留。SQLite 会复用释放的页面，数据库文件大小可能超过缓存预算。
+正文、HTML 和内嵌缩略图默认共用 256 MiB 磁盘缓存。启动前可设置进程环境变量 `MARU_CACHE_MB`，例如 PowerShell 中使用 `$env:MARU_CACHE_MB = '512'`；也可在左侧「本地缓存与隐私」中设置正文保留期限（或用 `MARU_CACHE_DAYS` 覆盖，如 `$env:MARU_CACHE_DAYS = '30'`）。超限或超期时仅清理可重新拉取的正文与内嵌缩略图，邮件头、标记、附件元数据、草稿、发件箱和已另存的文件均保留。如需立即抹除全部本地邮件缓存，可在「本地缓存与隐私」中点击「清除全部本地缓存」（会完整保留账号配置、系统凭据、数据库加密密钥、草稿与待发送发件箱任务，并执行数据库安全擦除与压缩）。
+
+### 本地缓存加密与目录权限
+
+本地 `mail.sqlite` 中的邮件正文、HTML、内嵌图片、邮件头、草稿、发件箱待投递 MIME、附件名、认证轨迹及账号配置均使用 AES-256-GCM 透明加密存储，随机主密钥按数据目录路径隔离并由系统凭据库（`keyring`）托管；应用数据目录与数据库文件在 Windows 上会收紧为仅当前用户与 `SYSTEM` 可访问（拒绝目录联接/重解析点），在 macOS/Linux 上强制 `0700`/`0600` 权限，并启用 SQLite `secure_delete` 与内存临时表以避免明文残留。若系统凭据库中缺失对应密钥或校验失败，Maru 会拒绝覆盖原有缓存并提示排查与安全重置指引。
 
 ### 连续阅读测试
 
@@ -128,7 +135,7 @@ cargo test --workspace
 cargo build --release --locked
 ```
 
-发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。发布时需核对 SDK 的分发许可，并将 `target/release/mail-app.exe`、`README.md` 和完整的 `ultralight` 子目录一起打包。解压到本机固定路径后再注册协议。缓存和凭据分别保存在用户数据目录及系统凭据库。
+发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。发布时需核对 SDK 的分发许可，并将 `target/release/mail-app.exe`、`README.md` 和完整的 `ultralight` 子目录一起打包。打包前请运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-release-check.ps1` 完成格式、测试、漏洞扫描与 Ultralight 清单 SHA-256 校验（详见[安全架构指南](security.md)）。解压到本机固定路径后再注册协议。缓存和凭据分别保存在用户数据目录及系统凭据库。
 
 Windows 11 22H2 起，系统可对原生窗口框架绘制 Mica。Slint 软件渲染的内容区使用 Fluent 纯色。旧系统或 DWM 拒绝材质时，应用继续使用 Fluent 纯色。主题菜单的手动浅色或深色可直接指定标题栏颜色。[Microsoft DWM 背景材质文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)
 
@@ -162,4 +169,4 @@ New-ItemProperty -LiteralPath $maruRegistered -Name 'Maru' -Value 'Software\Maru
 cargo test --release -p mail-core storage::benchmark::mailbox_10000 -- --ignored --exact --nocapture
 ```
 
-测试写入临时的 SQLite 文件，使用实际列表、关键词搜索和会话聚合接口查询 80 条首屏记录。输出首轮、21 轮中位数和 p95。关键词搜索测量现有 SQLite LIKE 路径。
+测试写入临时的 SQLite 文件，使用实际列表、关键词搜索和会话聚合接口查询 80 条首屏记录。输出首轮、21 轮中位数和 p95。关键词搜索测量加密缓存的流式按需解密检索路径。

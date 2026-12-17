@@ -19,6 +19,7 @@ impl Backend {
             return;
         }
         if let (Some(open), Some(id)) = (&self.opened, self.selection)
+            && !open.force_plain_text
             && self.viewport.width > 0
             && self.viewport.height > 0
         {
@@ -79,8 +80,11 @@ impl Backend {
             self.layout_worker.cancel();
             opened.remote_pixels = pictures;
         }
+        let pixel_exhausted = self.picture_cache.pixel_budget_exceeded();
         post(&self.ui, move |window| {
-            let notice = if failed {
+            let notice = if pixel_exhausted && remaining > 0 {
+                "部分远程图片超出单封邮件累计解码像素预算，已省略。"
+            } else if failed {
                 "图片未能加载，可重试或查看原版。"
             } else if remaining > 0 {
                 "部分图片未能加载。"
@@ -104,6 +108,9 @@ impl Backend {
             .map(|link| LinkRow {
                 host: link.host.as_str().into(),
                 url: link.url.as_str().into(),
+                display_text: link.display_text.as_str().into(),
+                risk_label: link.badge_label().into(),
+                risk_level: i32::from(link.risk_level()),
             })
             .collect::<Vec<_>>();
         let images = mail.inline_images.clone();
@@ -232,7 +239,18 @@ impl Backend {
         self.approved_link = Some(link.url.clone());
         let host = link.host.clone();
         let url = link.url.clone();
+        let confirm = LinkConfirm {
+            host: link.host.as_str().into(),
+            unicode_host: link.unicode_host.as_str().into(),
+            url: link.url.as_str().into(),
+            display_text: link.display_text.as_str().into(),
+            has_mismatch: link.has_text_mismatch(),
+            risk_label: link.badge_label().into(),
+            risk_level: i32::from(link.risk_level()),
+            reasons: link.warning_messages().join("\n").into(),
+        };
         post(&self.ui, move |window| {
+            window.set_link_confirm(confirm);
             window.set_link_host(host.into());
             window.set_link_url(url.into());
             window.set_modal(5);

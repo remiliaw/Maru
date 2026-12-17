@@ -474,8 +474,12 @@ impl OAuthAccount {
         store: Arc<dyn CredentialStore>,
     ) -> Result<(), OAuthError> {
         spawn_blocking(move || {
-            let _lock = vault::lock(&account)?;
-            vault::clear(store.as_ref(), &account)
+            {
+                let _lock = vault::lock(&account)?;
+                vault::clear(store.as_ref(), &account)?;
+            }
+            vault::remove_lock(&account);
+            Ok(())
         })
         .await
         .map_err(|_| OAuthError::Transport)?
@@ -488,9 +492,13 @@ impl OAuthAccount {
                 .retired
                 .lock()
                 .map_err(|_| CredentialError::StorageFailure)?;
-            let _vault_lock = vault::lock(&this.account)?;
-            *retired = true;
-            vault::clear(this.store.as_ref(), &this.account)
+            {
+                let _vault_lock = vault::lock(&this.account)?;
+                *retired = true;
+                vault::clear(this.store.as_ref(), &this.account)?;
+            }
+            vault::remove_lock(&this.account);
+            Ok(())
         })
         .await
         .map_err(|_| OAuthError::Transport)?

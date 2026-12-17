@@ -1,8 +1,23 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Result, ensure};
-use mail_core::{attachments::safe_filename, smtp_client::OutgoingAttachment, sync::SyncEngine};
+use mail_core::{
+    attachments::{SavedAttachment, safe_filename},
+    smtp_client::OutgoingAttachment,
+    sync::SyncEngine,
+};
 use rfd::AsyncFileDialog;
+
+#[cfg(test)]
+type SaveDialogHook = Box<dyn FnMut(String) -> Option<PathBuf> + Send>;
+
+#[cfg(test)]
+static SAVE_DIALOG_HOOK: std::sync::Mutex<Option<SaveDialogHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_save_dialog_hook(hook: Option<SaveDialogHook>) {
+    *SAVE_DIALOG_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
 
 pub(crate) const TRANSFER_DEADLINE: Duration = Duration::from_secs(90);
 
@@ -36,16 +51,36 @@ pub async fn save_file(
     id: i64,
     part: u32,
     filename: String,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<SavedAttachment>> {
     let suggestion = safe_filename(&filename);
-    let initial = AsyncFileDialog::new()
-        .set_title("保存邮件附件")
-        .set_file_name(suggestion);
-    let Some(path) = initial
-        .save_file()
-        .await
-        .map(|selection| selection.path().to_owned())
-    else {
+    #[cfg(test)]
+    let hooked = {
+        let mut guard = SAVE_DIALOG_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_mut().map(|hook| hook(suggestion.clone()))
+    };
+    #[cfg(test)]
+    let selected = if let Some(choice) = hooked {
+        choice
+    } else {
+        let initial = AsyncFileDialog::new()
+            .set_title("保存邮件附件")
+            .set_file_name(suggestion);
+        initial
+            .save_file()
+            .await
+            .map(|selection| selection.path().to_owned())
+    };
+    #[cfg(not(test))]
+    let selected = {
+        let initial = AsyncFileDialog::new()
+            .set_title("保存邮件附件")
+            .set_file_name(suggestion);
+        initial
+            .save_file()
+            .await
+            .map(|selection| selection.path().to_owned())
+    };
+    let Some(path) = selected else {
         return Ok(None);
     };
     let exists = {

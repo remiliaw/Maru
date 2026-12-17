@@ -15,11 +15,11 @@ anyhow = "=1.0.105"
 async-imap = { version = "=0.12.0", default-features = false, features = ["runtime-tokio"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["std", "serde"] }
 keyring = { version = "=3.6.3", default-features = false }
-lettre = { version = "=0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
+lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
 mail-parser = { version = "=1.0.2", features = ["full_encoding"] }
 open = "=5.4.5"
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "backend-winit", "renderer-software", "system-tray"] }
 slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
 thiserror = "=2.0.21"

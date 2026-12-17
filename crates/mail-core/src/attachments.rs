@@ -1,11 +1,17 @@
 //! Save a single decoded attachment under a caller-selected directory.
+mod origin;
+mod risk;
+
 use std::{
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path},
 };
 
-use mail_parser::MessageParser;
 use thiserror::Error;
+
+use origin::PersistTarget;
+pub use origin::{OriginMark, SavedAttachment};
+pub use risk::{AttachmentAssessment, AttachmentRisk, AttachmentWarning, display_filename};
 
 #[derive(Debug, Error)]
 pub enum AttachmentError {
@@ -13,12 +19,35 @@ pub enum AttachmentError {
     NotFound,
     #[error("无法为附件分配文件名")]
     NameUnavailable,
+    #[error("目标保存目录无效或不可用")]
+    InvalidDestination,
+    #[error("系统安全策略或防病毒服务已拦截此附件，文件未保留")]
+    BlockedBySecurity,
+    #[error("无法完成系统附件安全检查，文件未保留")]
+    SecurityCheckFailed,
     #[error("保存附件失败")]
     Io(#[from] io::Error),
 }
 
-pub(crate) fn save(raw: &[u8], part_id: u32, directory: &Path) -> Result<PathBuf, AttachmentError> {
-    let mail = MessageParser::default()
+#[cfg(test)]
+pub(crate) fn save(
+    raw: &[u8],
+    part_id: u32,
+    directory: &Path,
+) -> Result<std::path::PathBuf, AttachmentError> {
+    save_checked(raw, part_id, directory).map(|saved| saved.path)
+}
+
+pub(crate) fn save_checked(
+    raw: &[u8],
+    part_id: u32,
+    directory: &Path,
+) -> Result<SavedAttachment, AttachmentError> {
+    validate_directory(directory)?;
+    if raw.len() > crate::parser::budget::MAX_RAW_MIME_BYTES {
+        return Err(AttachmentError::NotFound);
+    }
+    let mail = crate::parser::bounded_mime_parser()
         .parse(raw)
         .ok_or(AttachmentError::NotFound)?;
     let attachment = mail
@@ -28,43 +57,46 @@ pub(crate) fn save(raw: &[u8], part_id: u32, directory: &Path) -> Result<PathBuf
     let name = attachment.attachment_name().unwrap_or_default();
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(&attachment.decoded())?;
-    persist(file, directory, name)
+    persist_checked(file, directory, name)
 }
 
+#[cfg(test)]
 pub(crate) fn persist(
-    mut file: tempfile::NamedTempFile,
+    file: tempfile::NamedTempFile,
     directory: &Path,
     name: &str,
-) -> Result<PathBuf, AttachmentError> {
-    let name = safe_filename(name);
-    let (stem, extension) = name
-        .rsplit_once('.')
-        .map_or((name.as_str(), String::new()), |(stem, extension)| {
-            (stem, format!(".{extension}"))
-        });
-    file.flush()?;
-    for counter in 0..1000 {
-        let candidate = if counter == 0 {
-            name.clone()
-        } else {
-            format!("{stem} ({counter}){extension}")
-        };
-        let path = directory.join(candidate);
-        match file.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => file = error.file,
-            Err(error) => return Err(error.error.into()),
-        }
-    }
-    Err(AttachmentError::NameUnavailable)
+) -> Result<std::path::PathBuf, AttachmentError> {
+    persist_checked(file, directory, name).map(|saved| saved.path)
+}
+
+pub(crate) fn persist_checked(
+    file: tempfile::NamedTempFile,
+    directory: &Path,
+    name: &str,
+) -> Result<SavedAttachment, AttachmentError> {
+    let safe_name = safe_filename(name);
+    origin::persist_secured(
+        file,
+        PersistTarget::Directory {
+            dir: directory,
+            safe_name: &safe_name,
+        },
+    )
 }
 
 pub fn safe_filename(name: &str) -> String {
-    let cleaned: String = name.chars().map(|c| {
-        if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            '_'
-        } else { c }
-    }).collect();
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if risk::is_hidden_or_bidi(c)
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     let cleaned = cleaned.trim_matches(['.', ' ']);
     let limit = cleaned.floor_char_boundary(200);
     let cleaned = cleaned[..limit].trim_end_matches(['.', ' ']);
@@ -97,9 +129,25 @@ pub fn safe_filename(name: &str) -> String {
 }
 
 /// Saves at the path chosen by the user, without overwriting an existing file.
-pub(crate) fn save_as(raw: &[u8], part_id: u32, path: &Path) -> Result<PathBuf, AttachmentError> {
+#[cfg(test)]
+pub(crate) fn save_as(
+    raw: &[u8],
+    part_id: u32,
+    path: &Path,
+) -> Result<std::path::PathBuf, AttachmentError> {
+    save_as_checked(raw, part_id, path).map(|saved| saved.path)
+}
+
+pub(crate) fn save_as_checked(
+    raw: &[u8],
+    part_id: u32,
+    path: &Path,
+) -> Result<SavedAttachment, AttachmentError> {
     let directory = validate_destination(path)?;
-    let mail = MessageParser::default()
+    if raw.len() > crate::parser::budget::MAX_RAW_MIME_BYTES {
+        return Err(AttachmentError::NotFound);
+    }
+    let mail = crate::parser::bounded_mime_parser()
         .parse(raw)
         .ok_or(AttachmentError::NotFound)?;
     let attachment = mail
@@ -108,29 +156,54 @@ pub(crate) fn save_as(raw: &[u8], part_id: u32, path: &Path) -> Result<PathBuf, 
         .ok_or(AttachmentError::NotFound)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(&attachment.decoded())?;
-    persist_as(file, path)
+    persist_as_checked(file, path)
+}
+
+pub(crate) fn validate_directory(directory: &Path) -> Result<(), AttachmentError> {
+    if directory
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(AttachmentError::InvalidDestination);
+    }
+    match std::fs::metadata(directory) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        _ => Err(AttachmentError::InvalidDestination),
+    }
 }
 
 pub(crate) fn validate_destination(path: &Path) -> Result<&Path, AttachmentError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(AttachmentError::NameUnavailable);
+    }
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(AttachmentError::NameUnavailable)?;
-    if !path.is_absolute() || safe_filename(name) != name {
+    if name.is_empty() || safe_filename(name) != name {
         return Err(AttachmentError::NameUnavailable);
     }
-    let directory = path.parent().ok_or(AttachmentError::NameUnavailable)?;
+    let directory = path.parent().ok_or(AttachmentError::InvalidDestination)?;
+    validate_directory(directory)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists").into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     Ok(directory)
 }
 
-pub(crate) fn persist_as(
-    mut file: tempfile::NamedTempFile,
+pub(crate) fn persist_as_checked(
+    file: tempfile::NamedTempFile,
     path: &Path,
-) -> Result<PathBuf, AttachmentError> {
-    validate_destination(path)?;
-    file.flush()?;
-    file.persist_noclobber(path).map_err(|error| error.error)?;
-    Ok(path.to_owned())
+) -> Result<SavedAttachment, AttachmentError> {
+    origin::persist_secured(file, PersistTarget::ExactPath(path))
 }
 
 #[cfg(test)]
@@ -144,15 +217,15 @@ mod tests {
         assert_eq!(safe_filename("COM¹.txt"), "_COM¹.txt");
         assert_eq!(safe_filename("... "), "attachment");
         let raw = include_bytes!("../tests/fixtures/attachment.eml");
-        let mail = MessageParser::default().parse(raw).unwrap();
+        let mail = mail_parser::MessageParser::default().parse(raw).unwrap();
         let part = mail.attachments().next().unwrap().id();
         let dir = tempfile::tempdir().unwrap();
         let first = save(raw, part, dir.path()).unwrap();
         let second = save(raw, part, dir.path()).unwrap();
         assert_eq!(first.file_name().unwrap(), "报告.bin");
         assert_eq!(second.file_name().unwrap(), "报告 (1).bin");
-        assert_eq!(std::fs::read(first).unwrap(), [0, 1, 2, 255]);
-        assert_eq!(std::fs::read(second).unwrap(), [0, 1, 2, 255]);
+        assert_eq!(std::fs::read(&first).unwrap(), [0, 1, 2, 255]);
+        assert_eq!(std::fs::read(&second).unwrap(), [0, 1, 2, 255]);
         let chosen = dir.path().join("另存.bin");
         assert_eq!(save_as(raw, part, &chosen).unwrap(), chosen);
         assert!(
@@ -161,6 +234,14 @@ mod tests {
         assert!(matches!(
             save_as(raw, part, &dir.path().join("NUL.txt")),
             Err(AttachmentError::NameUnavailable)
+        ));
+        assert!(matches!(
+            validate_destination(&dir.path().join("..").join("escape.txt")),
+            Err(AttachmentError::NameUnavailable)
+        ));
+        assert!(matches!(
+            save_checked(raw, part, &dir.path().join("missing-dir")),
+            Err(AttachmentError::InvalidDestination)
         ));
     }
 }

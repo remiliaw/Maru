@@ -466,4 +466,50 @@ mod selective {
             }
         }
     }
+
+    #[tokio::test]
+    async fn streamed_download_persists_with_windows_motw() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_bytes = b"streamed-attachment-payload";
+        let body = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+        let len = body.len();
+        let (mut session, server) = scripted_owned(vec![
+            (EXAMINE.into(), SELECT.into()),
+            (
+                format!("UID FETCH 9 (UID BODY.PEEK[2]<0.{len}>)"),
+                format!(
+                    "* 1 FETCH (UID 9 {})\r\n$tag OK done\r\n",
+                    literal("2", 0, &body)
+                ),
+            ),
+        ])
+        .await;
+        let part = Section {
+            path: "2".into(),
+            octets: len as u32,
+            base64: true,
+        };
+        let Payload::File(file) =
+            parts::download(&mut session, "INBOX", 9, 7, &part, Some(dir.path()))
+                .await
+                .unwrap()
+        else {
+            panic!("expected streamed temp file")
+        };
+        server.await.unwrap();
+        let saved = crate::attachments::persist_checked(file, dir.path(), "streamed.txt").unwrap();
+        assert_eq!(std::fs::read(&saved.path).unwrap(), raw_bytes);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                saved.origin_mark,
+                crate::attachments::OriginMark::WindowsMotw
+            );
+            let mut ads_path = saved.path.as_os_str().to_os_string();
+            ads_path.push(":Zone.Identifier");
+            let ads = std::fs::read_to_string(ads_path).unwrap();
+            assert!(ads.contains("[ZoneTransfer]"));
+            assert!(ads.contains("ZoneId=3"));
+        }
+    }
 }

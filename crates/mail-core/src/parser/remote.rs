@@ -16,11 +16,11 @@ use ureq::{
 };
 use url::Url;
 
-use super::{media, web_url};
+use super::{budget, media, web_url};
 
-pub(super) const MAX_REMOTE_IMAGES: usize = 6;
+pub(super) const MAX_REMOTE_IMAGES: usize = budget::MAX_REMOTE_IMAGES;
 
-const BATCH_BYTES: usize = 6 * 1024 * 1024;
+const BATCH_BYTES: usize = budget::MAX_REMOTE_BATCH_BYTES;
 
 fn public_name(host: &str) -> bool {
     let name = host.trim_end_matches('.').to_ascii_lowercase();
@@ -160,7 +160,8 @@ pub fn fetch_remote_pictures_while(
     active: impl Fn() -> bool,
 ) -> Vec<RemotePicture> {
     let mut remaining = BATCH_BYTES;
-    fetch_batch(urls, active, &mut remaining)
+    let mut pixel_budget = budget::ImagePixelBudget::default();
+    fetch_batch(urls, active, &mut remaining, &mut pixel_budget)
 }
 
 /// The two readers share bounded pixels and the remaining byte allowance,
@@ -170,6 +171,7 @@ pub struct SessionPictures(Mutex<Cache>);
 
 struct Cache {
     remaining: usize,
+    pixel_budget: budget::ImagePixelBudget,
     requested: HashSet<String>,
     pictures: Arc<Vec<RemotePicture>>,
 }
@@ -178,6 +180,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             remaining: BATCH_BYTES,
+            pixel_budget: budget::ImagePixelBudget::default(),
             requested: HashSet::new(),
             pictures: Arc::default(),
         }
@@ -185,9 +188,22 @@ impl Default for Cache {
 }
 
 impl SessionPictures {
+    pub fn with_used_pixels(used_pixels: u64) -> Self {
+        Self(Mutex::new(Cache {
+            pixel_budget: budget::ImagePixelBudget::with_used(used_pixels),
+            ..Cache::default()
+        }))
+    }
+
+    pub fn pixel_budget_exceeded(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|cache| cache.pixel_budget.is_exceeded())
+    }
+
     pub fn load(&self, urls: &[String], active: impl Fn() -> bool) -> Arc<Vec<RemotePicture>> {
-        self.load_with(urls, &active, |missing, budget| {
-            fetch_batch(missing, &active, budget)
+        self.load_with(urls, &active, |missing, budget, pixel_budget| {
+            fetch_batch(missing, &active, budget, pixel_budget)
         })
     }
 
@@ -195,7 +211,7 @@ impl SessionPictures {
         &self,
         urls: &[String],
         active: &impl Fn() -> bool,
-        fetch: impl FnOnce(&[String], &mut usize) -> Vec<RemotePicture>,
+        fetch: impl FnOnce(&[String], &mut usize, &mut budget::ImagePixelBudget) -> Vec<RemotePicture>,
     ) -> Arc<Vec<RemotePicture>> {
         // Serialize simultaneous grants from the native reader and the browser.
         // No async task or UI callback ever waits on this lock.
@@ -215,10 +231,16 @@ impl SessionPictures {
             cache.requested.insert(url.clone());
             missing.push(url.clone());
         }
-        if !missing.is_empty() && cache.remaining > 0 {
-            let new = fetch(&missing, &mut cache.remaining);
+        if !missing.is_empty() && cache.remaining > 0 && cache.pixel_budget.remaining() > 0 {
+            let Cache {
+                remaining,
+                pixel_budget,
+                pictures,
+                ..
+            } = &mut *cache;
+            let new = fetch(&missing, remaining, pixel_budget);
             if !new.is_empty() {
-                Arc::make_mut(&mut cache.pictures).extend(new);
+                Arc::make_mut(pictures).extend(new);
             }
         }
         if !active() {
@@ -242,8 +264,9 @@ fn fetch_batch(
     urls: &[String],
     active: impl Fn() -> bool,
     budget: &mut usize,
+    pixel_budget: &mut budget::ImagePixelBudget,
 ) -> Vec<RemotePicture> {
-    if !active() {
+    if !active() || pixel_budget.remaining() == 0 {
         return Vec::new();
     }
     let config = ureq::Agent::config_builder()
@@ -268,8 +291,14 @@ fn fetch_batch(
         .take(MAX_REMOTE_IMAGES)
         .take_while(|_| active())
         .filter_map(|url| {
-            let (image, original_size) =
-                fetch_one(&agent, image_url(url)?, until, &active, budget)?;
+            let (image, original_size) = fetch_one(
+                &agent,
+                image_url(url)?,
+                until,
+                &active,
+                budget,
+                pixel_budget,
+            )?;
             Some(RemotePicture {
                 url: url.clone(),
                 width: image.width(),
@@ -287,9 +316,10 @@ fn fetch_one(
     until: Instant,
     active: &impl Fn() -> bool,
     budget: &mut usize,
+    pixel_budget: &mut budget::ImagePixelBudget,
 ) -> Option<(image::RgbaImage, (u32, u32))> {
     for _ in 0..=3 {
-        if !active() || *budget == 0 || Instant::now() >= until {
+        if !active() || *budget == 0 || pixel_budget.remaining() == 0 || Instant::now() >= until {
             return None;
         }
         let mut response = agent
@@ -318,7 +348,7 @@ fn fetch_one(
         if !active() || Instant::now() >= until {
             return None;
         }
-        return media::bounded_image(&data, 512, 320);
+        return media::bounded_image_with_budget(&data, 512, 320, pixel_budget);
     }
     None
 }
@@ -364,7 +394,7 @@ mod tests {
         let urls: Vec<_> = (0..7)
             .map(|i| format!("https://example.test/{i}"))
             .collect();
-        let first = session.load_with(&urls, &|| true, |missing, left| {
+        let first = session.load_with(&urls, &|| true, |missing, left, _| {
             assert_eq!(missing.len(), 6);
             *left -= 123;
             vec![RemotePicture {
@@ -375,7 +405,7 @@ mod tests {
                 rgba: vec![0; 16],
             }]
         });
-        let second = session.load_with(&urls, &|| true, |missing, left| {
+        let second = session.load_with(&urls, &|| true, |missing, left, _| {
             assert_eq!(missing.len(), 5);
             assert_eq!(*left, BATCH_BYTES - 123);
             *left = 0;
@@ -384,12 +414,12 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert!(
             session
-                .load_with(&urls[1..], &|| true, |_, _| unreachable!())
+                .load_with(&urls[1..], &|| true, |_, _, _| unreachable!())
                 .is_empty()
         );
         assert!(
             session
-                .load_with(&urls, &|| false, |_, _| unreachable!())
+                .load_with(&urls, &|| false, |_, _, _| unreachable!())
                 .is_empty()
         );
     }

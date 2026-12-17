@@ -12,7 +12,12 @@ p { margin:4px 0; overflow-wrap:anywhere }
 button { font:inherit; padding:5px 12px; border-radius:5px; border:1px solid #8886; margin:4px 6px 4px 0; overflow-wrap:anywhere }
 button:enabled:hover { background:#8883 }
 #accept { color:white; background:#0067b8 }
-dialog { max-width:min(32rem,80vw); border:1px solid #8885; border-radius:10px }
+#accept.risky { color:inherit; background:inherit }
+#cancel.primary { color:white; background:#0067b8 }
+.link-warn { border-color:#c17d00; color:#8a5300 }
+.link-danger { border-color:#c50f1f; color:#a4262c; font-weight:600 }
+#warning { white-space:pre-line }
+dialog { max-width:min(34rem,85vw); border:1px solid #8885; border-radius:10px }
 dialog::backdrop { background:#0005 }
 main { flex:1; min-height:0 }
 iframe { width:100%; height:100%; border:0 }
@@ -105,16 +110,20 @@ function controls() {
         + " · 邮件脚本" + (code ? "已授权（限时 2 秒）" : "已停用");
 }
 
-function confirmAction(label, text, action) {
+function confirmAction(label, text, action, risky = false) {
     byId("warning").textContent = text;
     const accept = byId("accept");
+    const cancel = byId("cancel");
     accept.textContent = label;
+    accept.classList.toggle("risky", risky);
+    cancel.classList.toggle("primary", risky);
     accept.onclick = event => {
         if (!event.isTrusted) return;
         dialog.close();
         action();
     };
     dialog.showModal();
+    if (risky) cancel.focus();
 }
 byId("cancel").onclick = () => dialog.close();
 const failed = "预览已失效或内容超限，请回到 Maru 重新查看原版。";
@@ -178,11 +187,34 @@ addEventListener("pageshow", event => { if (event.persisted) location.reload(); 
     try {
         const data = await (await get("read")).json();
         [offline, , count, loaded, hasScripts] = data;
-        for (const url of data[1]) {
+        for (const item of data[1]) {
             const button = document.createElement("button");
-            button.textContent = url;
-            button.onclick = () => confirmAction("打开链接", "外部网站将获知你的访问。确认打开 " + url + "？",
-                () => window.open(url,"_blank","noopener,noreferrer"));
+            const prefix = item.risk_label ? "[" + item.risk_label + "] " : "";
+            button.textContent = prefix + item.host + " — " + item.url;
+            if (item.risk_level >= 2) button.classList.add("link-danger");
+            else if (item.risk_level === 1) button.classList.add("link-warn");
+            button.onclick = () => {
+                const lines = ["实际目标域名：" + item.host];
+                if (item.unicode_host && item.unicode_host !== item.host) {
+                    lines.push("显示形态（IDN）：" + item.unicode_host);
+                }
+                if (item.has_mismatch && item.display_text) {
+                    lines.push("邮件显示文字：" + item.display_text);
+                }
+                if (item.reasons && item.reasons.length) {
+                    lines.push("");
+                    for (const r of item.reasons) lines.push("• " + r);
+                }
+                lines.push("");
+                lines.push("完整目标链接：" + item.url);
+                lines.push("外部网站将获知你的访问，请确认是否继续打开。");
+                confirmAction(
+                    item.risk_level > 0 ? "仍要打开" : "打开链接",
+                    lines.join("\n"),
+                    () => window.open(item.url,"_blank","noopener,noreferrer"),
+                    item.risk_level > 0
+                );
+            };
             byId("links").append(button);
             byId("links").parentElement.hidden = false;
         }

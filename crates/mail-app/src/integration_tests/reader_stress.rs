@@ -11,30 +11,53 @@ fn cached_reader_stress() {
     let account = format!("maru-{key}-reader");
     let path = folder.path().join("mail.sqlite");
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    let db = runtime.block_on(Storage::open(&path)).unwrap();
+    let keys = std::sync::Arc::new(mail_core::storage::MemoryKeyProvider::default());
+    let db = runtime
+        .block_on(Storage::open_with_key_provider(&path, keys))
+        .unwrap();
     seed_accounts(&runtime, &db, &account, &format!("maru-{key}-other"));
     let inbox = format!("{account}|INBOX");
-    {
-        let mut connection = rusqlite::Connection::open(&path).unwrap();
-        let tx = connection.transaction().unwrap();
-        tx.execute("UPDATE folders SET uid_validity=1", []).unwrap();
-        for uid in 1..=60 {
+    runtime.block_on(async {
+        db.set_folder_uid_validity(&account, 1).await.unwrap();
+        for uid in 1..=60u32 {
             let card = format!(
                 r#"<table style="width:100%;background:#eee"><tr><td><img src="cid:cover@example.test"></td>
                 <td><b>消息 {uid}</b><p>Cached HTML fixture</p><a href="https://example.test/{uid}">Link</a></td></tr></table>"#
             );
             let html = (uid % 3 != 0).then(|| card.repeat(if uid % 3 == 1 { 5 } else { 18 }));
-            tx.execute("INSERT INTO messages(folder_id,uid,date,subject,sender_name,sender_address,seen,starred,
-                readable_text,thread_id,to_addresses,html) VALUES(?1,?2,?2,?3,'Reader','test@example.test',1,0,?4,?3,'',?5)",
-                rusqlite::params![inbox, uid,format!("fixture-{uid}"),format!("Message {uid}\n").repeat(24),html]).unwrap();
-            if html.is_some() {
-                tx.execute("INSERT INTO inline_images(message_id,part,label,width,height,rgba,content_id,original_width,original_height)
-                    VALUES(?1,1,'Cover',160,100,?2,'cover@example.test',160,100)",
-                    rusqlite::params![tx.last_insert_rowid(), [uid as u8,128,180,255].repeat(160*100)]).unwrap();
-            }
+            let inline_images = if html.is_some() {
+                vec![(
+                    1,
+                    "Cover".into(),
+                    160,
+                    100,
+                    [uid as u8, 128, 180, 255].repeat(160 * 100),
+                    Some("cover@example.test".into()),
+                    Some(160),
+                    Some(100),
+                )]
+            } else {
+                vec![]
+            };
+            db.seed_cached_message(mail_core::storage::CachedMessageSeed {
+                folder_id: inbox.clone(),
+                uid,
+                date: i64::from(uid),
+                subject: format!("fixture-{uid}"),
+                sender_name: "Reader".into(),
+                sender_address: "test@example.test".into(),
+                seen: true,
+                readable_text: Some(format!("Message {uid}\n").repeat(24)),
+                html,
+                thread_id: Some(format!("fixture-{uid}")),
+                to_addresses: Some(String::new()),
+                inline_images,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         }
-        tx.commit().unwrap();
-    }
+    });
     let (tx, events) = std_channel::channel();
     let adapter = Surface::default();
     platform::set_platform(Box::new(TestPlatform(tx, adapter.clone()))).unwrap();

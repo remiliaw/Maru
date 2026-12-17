@@ -24,6 +24,11 @@ export component Reader inherits Rectangle {
     in property <bool> history-back;
     callback inline-open(string);
     callback inspect-link(int);
+    in-out property <int> hovered-link: -1;
+    out property <string> hovered-link-preview: root.hovered-link >= 0 && root.hovered-link < root.links.length
+        ? (root.links[root.hovered-link].risk-label != "" ? "[" + root.links[root.hovered-link].risk-label + "] " : "")
+            + root.links[root.hovered-link].host + "  ·  " + root.links[root.hovered-link].url
+        : "";
     callback reply-all;
     callback forward;
     property <bool> show-links;
@@ -65,7 +70,39 @@ export component Reader inherits Rectangle {
         padding-left: root.width < 480px ? 12px : 24px;
         padding-right: root.width < 480px ? 12px : 24px;
         Text { text: root.mail.subject; font-size: 20px; font-weight: 600; wrap: word-wrap; min-height: 28px; max-height: 56px; overflow: elide; accessible-role: text; accessible-label: root.mail.subject; }
-        Text { text: root.mail.sender; overflow: elide; font-size: 14px; font-weight: 600; height: 20px; accessible-label: root.mail.sender; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.mail.sender;
+                wrap: word-wrap; max-height: 40px; overflow: elide;
+                font-size: 14px; font-weight: 600;
+                horizontal-stretch: 1;
+                accessible-label: root.mail.sender;
+            }
+            if root.mail.auth-label != "": Caption {
+                text: root.mail.auth-label;
+                font-weight: 600;
+                vertical-alignment: center;
+                color: root.mail.auth-level >= 3 ? AppStyle.danger
+                    : root.mail.auth-level == 2 ? AppStyle.warning
+                    : AppStyle.success;
+            }
+        }
+        if root.mail.security-banner != "": Rectangle {
+            border-radius: 4px; border-width: 1px;
+            background: root.mail.security-high-risk ? AppStyle.danger-bg : AppStyle.warning-bg;
+            border-color: root.mail.security-high-risk ? AppStyle.danger : AppStyle.warning;
+            VerticalLayout {
+                padding-left: 10px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px;
+                Text {
+                    text: root.mail.security-banner;
+                    font-size: 12px;
+                    color: root.mail.security-high-risk ? AppStyle.danger : AppStyle.warning;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                }
+            }
+        }
         HorizontalLayout {
             height: root.history.length > 0 ? 32px : 16px; spacing: 8px;
             if root.mail.recipients != "": Caption {
@@ -113,6 +150,12 @@ export component Reader inherits Rectangle {
             text: root.render-notice;
             wrap: word-wrap;
         }
+        if root.mail.budget-notice != "": Caption {
+            text: root.mail.budget-notice;
+            color: AppStyle.warning;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
         if root.remote-images-remaining > 0 || root.remote-images-notice != "": HorizontalLayout {
             spacing: 10px; alignment: start;
             if root.remote-images-remaining > 0: Button {
@@ -153,7 +196,7 @@ export component Reader inherits Rectangle {
                 content-width: root.css-height > 0 ? max(self.visible-width,root.css-width * 1px) : self.visible-width;
                 content-height: max(self.visible-height, root.css-height > 0 ? root.css-height * 1px : body-text.preferred-height + 24px);
                 init => { self.report-size(); }
-                changed message-id => { self.content-x = 0px; self.content-y = 0px; self.report-size(); }
+                changed message-id => { root.hovered-link = -1; self.content-x = 0px; self.content-y = 0px; self.report-size(); }
                 changed content-height => { if self.content-y < self.visible-height - self.content-height { self.content-y = self.visible-height - self.content-height; } }
                 changed visible-width => { self.content-x = 0px; self.report-size(); }
                 changed visible-height => { self.report-size(); }
@@ -179,6 +222,15 @@ export component Reader inherits Rectangle {
                         x: region.left * 1px; y: region.top * 1px;
                         width: region.w * 1px; height: region.h * 1px;
                         enabled: root.interactive; mouse-cursor: pointer;
+                        changed has-hover => {
+                            if region.link >= 0 {
+                                if self.has-hover {
+                                    root.hovered-link = region.link;
+                                } else if root.hovered-link == region.link {
+                                    root.hovered-link = -1;
+                                }
+                            }
+                        }
                         clicked => {
                             if region.link >= 0 { root.inspect-link(region.link); }
                             else { root.inline-open(region.part); }
@@ -203,6 +255,31 @@ export component Reader inherits Rectangle {
                     enabled: root.interactive; single-line: false; read-only: true; wrap: word-wrap;
                 }
             }
+            if root.hovered-link >= 0 && root.hovered-link < root.links.length: Rectangle {
+                x: 1px; y: parent.height - self.height - 1px;
+                width: parent.width - 2px; height: 28px;
+                background: AppStyle.hover-bar-bg;
+                Rule { x: 0px; y: 0px; width: parent.width; height: 1px; }
+                HorizontalLayout {
+                    padding-left: 10px; padding-right: 10px; spacing: 8px;
+                    if root.links[root.hovered-link].risk-label != "": Caption {
+                        text: root.links[root.hovered-link].risk-label;
+                        color: root.links[root.hovered-link].risk-level >= 2 ? AppStyle.danger : AppStyle.warning;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.links[root.hovered-link].host;
+                        font-size: 12px; font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Caption {
+                        text: root.links[root.hovered-link].url;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
         if root.inline-images.length > 0: HorizontalLayout {
             height: 55px; spacing: 6px; alignment: start;
@@ -217,13 +294,25 @@ export component Reader inherits Rectangle {
             enabled: root.interactive; clicked => { root.show-links = !root.show-links; if root.show-links { root.show-history = false; } }
         }
         if root.show-links && root.links.length > 0: ListView {
-            height: min(root.links.length * 43px, 86px);
+            height: min(root.links.length * 46px, 92px);
             for item[index] in root.links: Selectable {
-                height: 43px; label: "检查链接 " + item.url;
+                height: 46px;
+                label: item.risk-label != ""
+                    ? "检查链接 " + item.host + "（" + item.risk-label + "）"
+                    : "检查链接 " + item.url;
                 activated => { if root.interactive { root.inspect-link(index); } }
                 VerticalLayout {
                     padding-left: 8px; padding-right: 16px;
-                    Text { text: item.host; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: item.host; font-weight: 600; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                        if item.risk-label != "": Caption {
+                            text: item.risk-label;
+                            color: item.risk-level >= 2 ? AppStyle.danger : AppStyle.warning;
+                            font-weight: 650;
+                            vertical-alignment: center;
+                        }
+                    }
                     Caption { text: item.url; }
                 }
             }
@@ -233,13 +322,21 @@ export component Reader inherits Rectangle {
             height: min(root.attachments.length * 33px, 66px);
             for attachment in root.attachments: Selectable {
                 height: 33px;
-                label: "保存附件 " + attachment.name;
+                label: attachment.risk-label != ""
+                    ? "保存附件 " + attachment.name + "（" + attachment.risk-label + "）"
+                    : "保存附件 " + attachment.name;
                 activated => { if root.interactive && !root.file-busy { root.save-file(attachment.id); } }
                 HorizontalLayout {
                     spacing: 8px; padding-left: 8px; padding-right: 8px;
-                    Text { text: attachment.name; overflow: elide; horizontal-stretch: 1; }
-                    Caption { text: attachment.detail; }
-                    Caption { text: "保存"; }
+                    Text { text: attachment.name; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                    if attachment.risk-label != "": Caption {
+                        text: attachment.risk-label;
+                        color: attachment.risk-level >= 2 ? AppStyle.danger : AppStyle.warning;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Caption { text: attachment.detail; vertical-alignment: center; }
+                    Caption { text: "保存"; vertical-alignment: center; }
                 }
             }
         }

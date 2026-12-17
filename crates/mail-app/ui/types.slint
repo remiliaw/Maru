@@ -1,11 +1,13 @@
 export struct AccountRow { id: string, email: string, unread: string, state: string }
 export struct HistoryRow { id: string, label: string }
 export struct InlineRow { id: string, label: string, thumb: image }
-export struct LinkRow { host: string, url: string }
+export struct LinkRow { host: string, url: string, display-text: string, risk-label: string, risk-level: int }
+export struct LinkConfirm { host: string, unicode-host: string, url: string, display-text: string, has-mismatch: bool, risk-label: string, risk-level: int, reasons: string }
 export struct MailRow { checked: bool, thread-count: int, source: string, id: string, sender: string, subject: string, snippet: string, date: string, unread: bool }
 export struct MailRegion { left: float, top: float, w: float, h: float, link: int, part: string }
 export struct FolderRow { id: string, name: string, unread: string }
-export struct AttachmentRow { id: string, name: string, detail: string }
+export struct AttachmentRow { id: string, name: string, detail: string, risk-label: string, risk-level: int }
+export struct AttachmentConfirm { filename: string, extension: string, mime-type: string, size: string, risk-label: string, high-risk: bool, reasons: string, sender-notice: string, sender-high-risk: bool }
 export struct AccountForm {
     needs-authorization: bool,
     email: string,
@@ -27,4 +29,5 @@ export struct AccountForm {
 }
 export struct DraftForm { markdown: bool, forwarding: bool, sender-id: string, to: string, cc: string, subject: string, body: string, reply-id: string }
 export struct OutboxRow { id: string, subject: string, status: string, retryable: bool, confirm: bool, copy-only: bool }
-export struct Reading { id: string, subject: string, sender: string, recipients: string, date: string, text: string, rich: bool, replyable: bool }
+export struct Reading { id: string, subject: string, sender: string, recipients: string, date: string, text: string, rich: bool, replyable: bool, auth-label: string, auth-level: int, security-banner: string, security-high-risk: bool, budget-notice: string }
+export struct CachePrivacyInfo { retention-index: int, env-override: bool, env-days: int, summary: string, preserve-note: string }

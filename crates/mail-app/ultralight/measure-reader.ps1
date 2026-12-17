@@ -23,6 +23,7 @@ try {
     $env:MARU_STRESS_ROUNDS = $Rounds
     $env:MARU_TEST_RENDERER = $renderer
     $process = Start-Process -FilePath $test -ArgumentList 'cached_reader_stress','--ignored','--nocapture' -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errors
+    $null = $process.Handle
 } finally {
     $env:MARU_STRESS_ROUNDS = $oldRounds
     $env:MARU_TEST_RENDERER = $previous
@@ -49,10 +50,11 @@ while (!$process.HasExited) {
             if (!$child.HasExited) { throw }
         } finally { $child.Dispose() }
     }
-    $line = Get-Content -LiteralPath $log -Tail 1
-    if ($line -match '^frame (\d+) ') { $frame = [int]$Matches[1] }
-    if ($line -match '^latency_ms') { $frame = $frames }
-    if ($line -eq 'idle') { $frame = $idleFrame }
+    foreach ($line in (Get-Content -LiteralPath $log -Tail 5 -ErrorAction SilentlyContinue)) {
+        if ($line -match '^frame (\d+) ') { $frame = [int]$Matches[1] }
+        if ($line -match '^latency_ms') { $frame = $frames }
+        if ($line -eq 'idle') { $frame = $idleFrame }
+    }
     if ($main -gt 0) {
         $samples.Add([pscustomobject]@{
             time = $clock.ElapsedMilliseconds

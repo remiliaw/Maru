@@ -1,0 +1,63 @@
+{
+  "sdk": "Ultralight",
+  "version": "2.0.0-beta.3",
+  "platform": "windows-x64",
+  "source_url": "https://ultralig.ht/download/",
+  "helper_binary": "maru-render.exe",
+  "runtime_files": [
+    {
+      "path": "AppCore.dll",
+      "size": 1285632,
+      "sha256": "a15f308d6f7a3fdb24c3f9d2d56117fbe08992c5ec80f91c144be90becf37747"
+    },
+    {
+      "path": "Ultralight.dll",
+      "size": 1803264,
+      "sha256": "1cd89af8aa51c591dba8a61a70facf3d684a420f248b306a17b532eec9cc3fad"
+    },
+    {
+      "path": "UltralightCore.dll",
+      "size": 3436032,
+      "sha256": "9678888b9c4e6593d519543c49e185bb7330ce7bc53a0bc5851cc7a18ee18c3a"
+    },
+    {
+      "path": "WebCore.dll",
+      "size": 50381824,
+      "sha256": "b7d11ef8b7a586d408b0f4a485c8f9c1c0d19188d3bf2e52edf540b0e043be89"
+    },
+    {
+      "path": "assets/resources/icudt67l.dat",
+      "size": 6463504,
+      "sha256": "454ea0ba9b8cf87a4a6f801e8a51eefae77e4ad6fc5183c3b7544b920bbbd591"
+    },
+    {
+      "path": "assets/resources/cacert.pem",
+      "size": 219265,
+      "sha256": "91f37c55b354111137dd456aacb3a57592d5135478d81554f9c87ea37deaedb4"
+    }
+  ],
+  "license_files": [
+    {
+      "path": "license/EULA.txt",
+      "size": 5968,
+      "sha256": "5be121c3287d1629eed6c96d7825f7f7c5a21c72200c005633c99ffc81cdc801"
+    },
+    {
+      "path": "license/LICENSE.txt",
+      "size": 38972,
+      "sha256": "3c21cc1492e9ce1d00d8881c77e43a82cb53d94acf21576953ccdccd4c16270f"
+    },
+    {
+      "path": "license/NOTICES.md",
+      "size": 69646,
+      "sha256": "832be9412eb0d4d49a704c04eb3fbe24e9bd81817843f78dbde9dde2fbbbe289"
+    }
+  ],
+  "security_updates": [
+    {
+      "date": "2026-12-17",
+      "sdk_version": "2.0.0-beta.3",
+      "notes": "Initial baseline SHA-256 inventory and runtime fail-closed verification (Goal S7)."
+    }
+  ]
+}

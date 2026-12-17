@@ -1,10 +1,14 @@
 //! Inert input for the desktop HTML layout engine. Resource names in the output
 //! are local indices. The renderer has no URL or filesystem resolver.
-use super::{InlineImage, MailLink, css_urls, dom, media, remote, srcset, vector, web_url};
+use super::{
+    InlineImage, MailLink,
+    budget::{self, BudgetReason, CssBudget, ImagePixelBudget},
+    css_urls, dom, media, remote, srcset, vector, web_url,
+};
 use markup5ever_rcdom::{Handle, NodeData};
 use std::{fmt::Write, ops::Range};
 
-const MAX_LAYOUT_IMAGES: usize = 160;
+const MAX_LAYOUT_IMAGES: usize = budget::MAX_LAYOUT_IMAGES;
 
 #[derive(Debug)]
 pub struct LayoutImage {
@@ -44,7 +48,7 @@ impl LayoutMarkup {
     ) -> Option<String> {
         use base64::prelude::{BASE64_STANDARD, Engine as _};
         use image::ImageEncoder;
-        const MAX_BYTES: usize = 11 * 1024 * 1024;
+        const MAX_BYTES: usize = budget::MAX_OFFLINE_HTML_BYTES;
         let mut result = String::with_capacity(self.html.len());
         // Store offsets, not a second copy of each data URL. No cross-message cache.
         let mut encoded = std::collections::HashMap::<_, Range<usize>>::new();
@@ -204,10 +208,16 @@ fn register_background(
     Some(index)
 }
 
-fn write_css(doc: &mut LayoutMarkup, css: &str, images: &[InlineImage], attribute: bool) {
+fn write_css(
+    doc: &mut LayoutMarkup,
+    css: &str,
+    images: &[InlineImage],
+    attribute: bool,
+    css_budget: &mut CssBudget,
+) -> Result<(), BudgetReason> {
     let append = if attribute { escape } else { String::push_str };
     let mut end = 0;
-    css_urls::visit_values(css, |span, value| {
+    css_urls::visit_values_budgeted(css, attribute, css_budget, |span, value| {
         append(&mut doc.html, &css[end..span.start]);
         end = span.end;
         match value {
@@ -226,8 +236,9 @@ fn write_css(doc: &mut LayoutMarkup, css: &str, images: &[InlineImage], attribut
                 doc.color_schemes.push((start..doc.html.len(), dark));
             }
         }
-    });
+    })?;
     append(&mut doc.html, &css[end..]);
+    Ok(())
 }
 
 fn write_srcset(doc: &mut LayoutMarkup, raw: &str, alt: &str, images: &[InlineImage]) -> bool {
@@ -256,7 +267,7 @@ fn write_srcset(doc: &mut LayoutMarkup, raw: &str, alt: &str, images: &[InlineIm
     !first
 }
 
-pub(super) const MAX_HTML_BYTES: usize = 768 * 1024;
+pub(super) const MAX_HTML_BYTES: usize = budget::MAX_HTML_BYTES;
 
 pub fn layout_markup(
     html: &str,
@@ -274,14 +285,34 @@ pub(super) fn from_tree(
     images: &[InlineImage],
     links: &[MailLink],
 ) -> Option<LayoutMarkup> {
+    let mut pixel_budget = ImagePixelBudget::default();
+    from_tree_budgeted(tree, images, links, &mut pixel_budget)
+        .ok()
+        .map(|(doc, _)| doc)
+}
+
+pub(super) fn from_tree_budgeted(
+    tree: &super::RcDom,
+    images: &[InlineImage],
+    links: &[MailLink],
+    pixel_budget: &mut ImagePixelBudget,
+) -> Result<(LayoutMarkup, u64), BudgetReason> {
     let mut doc = LayoutMarkup::default();
     let mut pending: Vec<(Handle, bool, usize, bool)> =
         vec![(tree.document.clone(), false, 0, false)];
     let mut count = 0usize;
     let mut vector_budget = vector::SvgRasterBudget::default();
+    let mut css_budget = CssBudget::default();
+    let start_pixels = pixel_budget.used();
     while let Some((node, closing, depth, css)) = pending.pop() {
-        if depth > 48 || count > 6000 || doc.html.len() > 1024 * 1024 {
-            return None;
+        if depth > budget::MAX_LAYOUT_DOM_DEPTH {
+            return Err(BudgetReason::HtmlDepthExceeded);
+        }
+        if count > budget::MAX_DOM_NODES {
+            return Err(BudgetReason::HtmlNodeCountExceeded);
+        }
+        if doc.html.len() > budget::MAX_LAYOUT_OUTPUT_BYTES {
+            return Err(BudgetReason::LayoutOutputTooLarge);
         }
         count += usize::from(!closing);
         let mut children_css = false;
@@ -289,7 +320,7 @@ pub(super) fn from_tree(
             NodeData::Document => (),
             NodeData::Text { contents } => {
                 if css {
-                    write_css(&mut doc, &contents.borrow(), images, false);
+                    write_css(&mut doc, &contents.borrow(), images, false, &mut css_budget)?;
                 } else {
                     escape(&mut doc.html, &contents.borrow());
                 }
@@ -465,7 +496,7 @@ pub(super) fn from_tree(
                                 if !text.is_empty() && text.len() <= 1024 {
                                     let _ = write!(doc.html, " {attr}=\"");
                                     if matches!(attr, "media" | "sizes") {
-                                        write_css(&mut doc, text, images, true);
+                                        write_css(&mut doc, text, images, true, &mut css_budget)?;
                                     } else {
                                         escape(&mut doc.html, text);
                                     }
@@ -523,7 +554,7 @@ pub(super) fn from_tree(
                     ) {
                         let _ = write!(doc.html, " {key}=\"");
                         if key == "style" {
-                            write_css(&mut doc, &attr.value, images, true);
+                            write_css(&mut doc, &attr.value, images, true, &mut css_budget)?;
                         } else if tag == "img" && key == "alt" {
                             let alt: String = attr.value.chars().take(160).collect();
                             escape(&mut doc.html, &alt);
@@ -541,8 +572,8 @@ pub(super) fn from_tree(
                     && let Some(index) = links.iter().position(|link| link.url == url.as_str())
                 {
                     let anchor = doc.links.len();
-                    if anchor >= 512 {
-                        return None;
+                    if anchor >= budget::MAX_LAYOUT_ANCHORS {
+                        return Err(BudgetReason::HtmlNodeCountExceeded);
                     }
                     let _ = write!(
                         doc.html,
@@ -553,7 +584,7 @@ pub(super) fn from_tree(
                 if tag == "img" || embedded_media {
                     let index = doc.images.len();
                     if index >= MAX_LAYOUT_IMAGES {
-                        return None;
+                        return Err(BudgetReason::HtmlNodeCountExceeded);
                     }
                     let (source, alt) = match tag {
                         "video" => (value("poster"), "视频"),
@@ -573,7 +604,8 @@ pub(super) fn from_tree(
                     };
                     let mut asset = layout_image(source, alt, images);
                     if tag == "svg"
-                        && let Some((intrinsic, raster, svg)) = vector_budget.read(&node)
+                        && let Some((intrinsic, raster, svg)) =
+                            vector_budget.read_with_pixel_budget(&node, pixel_budget)
                     {
                         asset.intrinsic = intrinsic;
                         asset.raster = Some(raster);
@@ -592,7 +624,7 @@ pub(super) fn from_tree(
                     let sizes = value("sizes");
                     if !sizes.is_empty() && sizes.len() <= 1024 {
                         doc.html.push_str(" sizes=\"");
-                        write_css(&mut doc, sizes, images, true);
+                        write_css(&mut doc, sizes, images, true, &mut css_budget)?;
                         doc.html.push('"');
                     }
                 }
@@ -605,15 +637,19 @@ pub(super) fn from_tree(
             }
             _ => continue,
         }
+        let children = node.children.borrow();
+        if count.saturating_add(children.len()) > budget::MAX_DOM_NODES.saturating_add(64) {
+            return Err(BudgetReason::HtmlNodeCountExceeded);
+        }
         pending.extend(
-            node.children
-                .borrow()
+            children
                 .iter()
                 .rev()
                 .map(|c| (c.clone(), false, depth + 1, children_css)),
         );
     }
-    Some(doc)
+    let svg_pixels = pixel_budget.used().saturating_sub(start_pixels);
+    Ok((doc, svg_pixels))
 }
 
 #[cfg(test)]

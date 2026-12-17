@@ -5,9 +5,9 @@ import { MailList } from "mail-list.slint";
 import { Reader } from "reader.slint";
 import { MailRegion } from "types.slint";
 export { MailRegion }
-import { Sheet, Overlay, AccountDialog, ComposeDialog, DeleteDialog, OutboxDialog } from "dialogs.slint";
-import { AccountForm, AccountRow, HistoryRow, InlineRow, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading } from "types.slint";
-export { AccountForm, AccountRow, HistoryRow, InlineRow, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading }
+import { Sheet, Overlay, AccountDialog, AttachmentConfirmDialog, CachePrivacyDialog, ClearCacheConfirmDialog, ComposeDialog, DeleteDialog, LinkDialog, OutboxDialog } from "dialogs.slint";
+import { AccountForm, AccountRow, AttachmentConfirm, CachePrivacyInfo, HistoryRow, InlineRow, LinkConfirm, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading } from "types.slint";
+export { AccountForm, AccountRow, AttachmentConfirm, CachePrivacyInfo, HistoryRow, InlineRow, LinkConfirm, LinkRow, DraftForm, FolderRow, MailRow, AttachmentRow, OutboxRow, Reading }
 
 export component MaruTray inherits SystemTrayIcon {
     icon: @image-url("../../../design/logo/maru-icon-16.png");
@@ -53,6 +53,10 @@ export component AppWindow inherits Window {
     in property <int> selection-count;
     in property <string> link-host;
     in property <string> link-url;
+    in property <LinkConfirm> link-confirm;
+    in-out property <int> hovered-link: -1;
+    out property <string> hovered-link-preview: reader.hovered-link-preview;
+    in property <string> reply-notice;
     callback thread-view(bool);
     callback history-open(string);
     callback history-page(int);
@@ -121,8 +125,11 @@ export component AppWindow inherits Window {
     in property <[AttachmentRow]> draft-attachments;
     in property <string> attachment-total;
     in property <bool> file-busy;
+    in property <AttachmentConfirm> attachment-confirm;
     in property <bool> keep-in-tray;
     in property <[OutboxRow]> outbox-rows;
+    in property <CachePrivacyInfo> cache-privacy;
+    in-out property <bool> cache-busy;
 
     callback choose-folder(string);
     callback filter-mail(string, bool);
@@ -140,12 +147,17 @@ export component AppWindow inherits Window {
     callback draft-changed(DraftForm);
     callback send-mail(DraftForm);
     callback save-attachment(string, string);
+    callback confirm-save-attachment();
+    callback cancel-save-attachment();
     callback choose-attachments;
     callback remove-attachment(int);
     callback discard-draft;
     callback show-outbox;
     callback retry-delivery(string, bool);
     callback keep-in-tray-changed(bool);
+    callback open-cache-privacy();
+    callback cache-retention-changed(int);
+    callback clear-local-cache();
     in property <bool> command-scope: root.modal == 0 && root.configured && !root.file-busy;
 
 
@@ -164,7 +176,7 @@ export component AppWindow inherits Window {
         x: 0px; y: 0px; width: root.width; height: root.height;
         spacing: 0px;
         Navigation {
-            width: 208px; outbox-open: root.modal == 4; accounts: root.account-rows; selected-account: root.selected-account;
+            width: 208px; outbox-open: root.modal == 4; privacy-open: root.modal == 8 || root.modal == 9; accounts: root.account-rows; selected-account: root.selected-account;
             account-view(id) => { root.account-view(id); }
             add-account => { root.account-settings(true); } folders: root.folders; account: root.account;
             selected: root.folder-id; status: root.status; syncing: root.syncing; keep-in-tray: root.keep-in-tray;
@@ -175,6 +187,7 @@ export component AppWindow inherits Window {
             settings => { root.account-settings(false); }
             sync => { root.sync-mail(); }
             outbox => { root.show-outbox(); }
+            open-cache-privacy => { root.open-cache-privacy(); }
             tray-changed(enabled) => { root.keep-in-tray-changed(enabled); }
         }
         Rule { width: 1px; }
@@ -191,8 +204,9 @@ export component AppWindow inherits Window {
             page(direction) => { root.mail-page(direction); }
         }
         Rule { width: 1px; }
-        Reader {
+        reader := Reader {
             horizontal-stretch: 1;
+            hovered-link <=> root.hovered-link;
             page-regions: root.page-regions; page-strips: root.page-strips; render-notice: root.render-notice; css-height: root.css-height; css-width: root.css-width;
             reading-size(w, h, scale) => { root.reading-size(w, h, scale); }
             mail: root.reading; attachments: root.attachments; configured: root.configured; interactive: root.modal == 0;
@@ -236,6 +250,7 @@ export component AppWindow inherits Window {
         accounts: root.account-rows; sender-names: root.sender-names; sender-index: root.sender-index;
         draft: root.draft; busy: root.sending; notice: root.send-notice;
         attachments: root.draft-attachments; attachment-total: root.attachment-total; file-busy: root.file-busy;
+        reply-notice: root.reply-notice;
         cancel(value) => { root.draft-changed(value); root.modal = 0; }
         change(value) => { root.draft-changed(value); }
         send(value) => { root.sending = true; root.send-mail(value); }
@@ -253,22 +268,10 @@ export component AppWindow inherits Window {
         close => { root.modal = 0; }
         retry(id, confirmed) => { root.retry-delivery(id, confirmed); }
     }
-    if root.modal == 5: Overlay {
-        Sheet {
-            width: min(540px, parent.width - 44px); height: 335px;
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            VerticalLayout {
-                padding: 20px; spacing: 10px;
-                Text { text: "打开邮件链接"; font-size: 22px; font-weight: 650; }
-                TextEdit { text: root.link-host; read-only: true; wrap: char-wrap; height: 103px; }
-                TextEdit { text: root.link-url; read-only: true; wrap: char-wrap; vertical-stretch: 1; }
-                HorizontalLayout {
-                    alignment: end; spacing: 8px;
-                    Button { text: "在系统浏览器打开"; primary: true; clicked => { root.modal = 0; root.open-link(); } }
-                    Button { text: "取消"; clicked => { root.modal = 0; } }
-                }
-            }
-        }
+    if root.modal == 5: LinkDialog {
+        info: root.link-confirm;
+        cancel => { root.modal = 0; }
+        confirm => { root.modal = 0; root.open-link(); }
     }
     if root.modal == 6: Overlay {
         Sheet {
@@ -291,5 +294,23 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+    if root.modal == 7: AttachmentConfirmDialog {
+        info: root.attachment-confirm;
+        cancel => { root.modal = 0; root.cancel-save-attachment(); }
+        confirm => { root.modal = 0; root.confirm-save-attachment(); }
+    }
+    if root.modal == 8: CachePrivacyDialog {
+        info: root.cache-privacy;
+        busy: root.cache-busy;
+        close => { root.modal = 0; }
+        retention-changed(index) => { root.cache-retention-changed(index); }
+        request-clear => { root.modal = 9; }
+    }
+    if root.modal == 9: ClearCacheConfirmDialog {
+        preserve-note: root.cache-privacy.preserve-note;
+        busy: root.cache-busy;
+        cancel => { root.modal = 8; }
+        confirm => { root.cache-busy = true; root.clear-local-cache(); }
     }
 }
