@@ -152,10 +152,3 @@ pub(crate) fn verify_runtime_dir_with_policy(
 
     Ok(())
 }
-
-#[cfg(not(windows))]
-pub(crate) fn verify_runtime_dir(_exe_dir: &Path, _helper_path: &Path) -> Result<(), SpawnError> {
-    let _ = manifest()?;
-    let _ = compiled_pinned_helper();
-    Ok(())
-}

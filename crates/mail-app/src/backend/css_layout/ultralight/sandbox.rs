@@ -6,6 +6,7 @@
 //! currently apply baseline environment clearing and symlink rejection only;
 //! kernel sandboxing on macOS/Linux is not yet implemented or verified.
 
+#[cfg(windows)]
 mod integrity;
 #[cfg(not(windows))]
 mod unix;
@@ -20,31 +21,34 @@ use windows as imp;
 #[cfg(all(test, windows))]
 pub(super) use windows::{compile_test_probe, is_process_alive};
 
-#[cfg(test)]
-pub(super) use integrity::verify_runtime_dir;
 #[cfg(all(test, windows))]
-pub(super) use integrity::{PinnedHelper, verify_runtime_dir_with_policy};
+pub(super) use integrity::{PinnedHelper, verify_runtime_dir, verify_runtime_dir_with_policy};
 
 use std::path::Path;
 
 #[derive(Clone, Copy)]
-pub(super) struct PipeHandle(usize);
+pub(super) struct PipeHandle {
+    #[cfg(windows)]
+    raw: usize,
+}
 
 impl PipeHandle {
     #[cfg(windows)]
     pub(super) fn from_file(file: &std::fs::File) -> Self {
         use std::os::windows::io::AsRawHandle;
-        Self(file.as_raw_handle() as usize)
+        Self {
+            raw: file.as_raw_handle() as usize,
+        }
     }
 
     #[cfg(not(windows))]
     pub(super) fn from_file(_file: &std::fs::File) -> Self {
-        Self(0)
+        Self {}
     }
 
     #[cfg(windows)]
     pub(super) fn raw(self) -> usize {
-        self.0
+        self.raw
     }
 }
 

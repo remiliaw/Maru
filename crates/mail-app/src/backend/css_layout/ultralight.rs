@@ -353,6 +353,7 @@ mod tests {
     use super::*;
     use mail_core::parser::layout_markup;
 
+    #[cfg(windows)]
     fn make_v2_request(html: &str) -> Request {
         Request {
             id: 1,

@@ -1107,12 +1107,14 @@ async fn large_outbox_and_multi_draft_migration_bounded_memory_and_lossless() {
 
     #[cfg(windows)]
     let ws_before = current_process_working_set_bytes();
+    #[cfg(windows)]
     let t0 = std::time::Instant::now();
 
     let keys = Arc::new(MemoryKeyProvider::default());
     let db = Storage::open_with_key_provider(&db_path, keys)
         .await
         .unwrap();
+    #[cfg(windows)]
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     #[cfg(windows)]
