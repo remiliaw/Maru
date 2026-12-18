@@ -1,5 +1,33 @@
 # Maru 邮箱开发计划
 
+## Goal R1 · Windows 安装、卸载、用户数据保护与首个 GitHub Release（2026-12-18）
+
+- [x] **R1.1 & R1.2 安装工具选型与 Windows 安装体验（`installer/windows/maru.iss`）**：
+  - 选用官方 **Inno Setup 6.7.3**（`JRSoftware.InnoSetup`，SHA-256 校验通过，当前用户权限安装，不增加运行时依赖，无额外常驻服务或计划任务，支持 Windows 11 x64 `x64compatible`、简体中文/英文双语向导、Modern Dynamic 浅/深色自适应风格与既有 Maru 图标）。
+  - 默认当前用户安装模式（`PrivilegesRequired=lowest`，无需管理员权限 / 无 UAC 提权），默认安装目录为 `%LOCALAPPDATA%\Programs\Maru`，与用户数据目录 `%LOCALAPPDATA%\Maru`（及自定义 `MARU_DATA_DIR`）严格分离；安装向导及静默安装均自动拒绝任何与数据目录、子目录或系统关键目录重叠的路径；默认不添加开机自启动，不强制设为系统默认邮箱客户端。
+- [x] **R1.3 发布白名单、第三方许可确认与编译期固化完整性**：
+  - 检查 Slint 1.19.1（`LicenseRef-Slint-Royalty-free-2.0`：在 `README.md` 与发布页展示 Slint 署名徽章并保留许可声明）及 Ultralight SDK `2.0.0-beta.3`（`LICENSE.txt` Free License V2 + `EULA.txt` + `NOTICES.md`，动态链接并随附完整声明与 LGPL 2.1 `WebCore` 源码链接），新增根级 [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt) 与 [`CHANGELOG.md`](CHANGELOG.md)。
+  - [`scripts/build-windows-release.ps1`](scripts/build-windows-release.ps1) 在独立 staging 目录按 14 项明确白名单组装发布文件（禁止 `.env`、`*.sqlite*`、`.pdb`、符号链接及目录联接），保持 Ultralight 目录结构与编译期固化 `maru-render.exe` SHA-256（`187a11e87e65...`）校验不变，缺失或校验失败时仍自动回退原生文本阅读。
+- [x] **R1.4–R1.6 用户数据保护、标准卸载与覆盖升级机制**：
+  - 统一工作区版本 `0.1.0-beta.1`（单源读取根 `Cargo.toml`，在 `crates/mail-app/build.rs` 与打包脚本中映射到 Windows PE/安装器数值版本 `0.1.0.2001` 与 `VS_FF_PRERELEASE`）。
+  - 安装、覆盖升级（`0.0.9-beta.1` → `0.1.0-beta.1` → `0.1.0`）、同版本修复与普通卸载全程不读取、解密、重加密或删除用户数据库、系统凭据、草稿、发件箱队列、`.env`、外部另存附件或安装目录内用户额外文件；升级前复用同一 `AppId`（`{B7D5A3F1-6C2E-4E8B-9A41-2F7E8D1C4B90}`）且通过 SemVer 比较阻止低版本（含 Beta < 稳定版）降级覆盖。
+  - 在 `crates/mail-app/src/icon.rs` 响应 `WM_QUERYENDSESSION`/`WM_ENDSESSION` 触发有序事件循环退出与后台落盘；安装脚本与卸载脚本通过 Windows Restart Manager（`rstrtmgr.dll`，标志 `0` 非强杀）请求运行中（含托盘驻留）实例优雅退出后再替换或清理文件；普通卸载弹窗与静默卸载默认保留全部用户数据，不删除用户后来手动放入安装目录的文件或他处便携版实例。
+- [x] **R1.7 & R1.8 Windows 系统集成与免安装便携版 ZIP**：
+  - 安装版在 `HKCU` 注册 `Maru.Mailto`、`Software\Maru\Capabilities`、`RegisteredApplications` 及 `AppUserModelId\Maru.Mail.Desktop`（供用户在系统「默认应用」中选择，绝不修改 `UserChoice`），`crates/mail-app/src/notifications.rs` 与 `icon.rs` 仅在当前 `exe` 路径与已注册安装路径一致时启用 `Maru.Mail.Desktop`（启动绝不因通知注册失败受阻）；卸载时按可执行路径所有权校验清理，绝不误删用户手动注册的便携版协议。
+  - 同步生成 `Maru-0.1.0-beta.1-Windows-x64-Portable.zip`（含 `PORTABLE-README.txt`），不写入注册表或快捷方式，并明确提示其本地数据与凭据仍依赖当前 Windows 用户环境的 `%LOCALAPPDATA%\Maru` 与 Windows 凭据管理器。
+- [x] **R1.9–R1.11 自动化发布构建、隔离生命周期验收与性能回归**：
+  - `scripts/security-release-check.ps1` **9/9 PASS**；`cargo fmt --all -- --check`、`cargo check -p mail-core --no-default-features --features mail-protocols --locked`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace --locked`（`mail-core` **155 通过 / 7 忽略** + `real_mail` 1 忽略、`mail-app` **23 通过 / 3 忽略**，全工作区 **178 通过 / 0 失败 / 11 忽略**）、`cargo audit`（0 漏洞）、`cargo deny --locked check`、`real_ultralight_sandboxed_rendering_and_reuse`（Job 峰值提交 **34.04 MiB**）全部通过。
+  - [`scripts/test-windows-installer.ps1`](scripts/test-windows-installer.ps1) 使用隔离测试 `AppId`、独立 `HKCU` 命名空间与临时 `MARU_DATA_DIR` 完成 **8 项自动化场景全部通过**（`R1-A0`、`R1-F1` 便携版中文空格路径离线启动、`R1-C0` 数据目录重叠拦截、`R1-A1` 首次非管理员中文空格路径安装、`R1-D1` 覆盖升级与修复、`R1-D2` SemVer 降级阻止、`R1-E1` 运行中实例 Restart Manager 优雅退出、`R1-E2` 普通卸载数据/额外文件/便携协议保留及重装 `database_id`/`key_id` 恢复），本机真实 `%LOCALAPPDATA%\Maru` 与生产注册表零改动；另如实标记 `R1-UI1`（图形向导交互点击取消/重试按钮）与 `R1-OS1`（Windows 设置图形界面选中及 Toast 视觉横幅）为 `NOT_TESTED`（自动化静默模式下未做人工图形点击）。
+  - **体积与性能回归**：Windows Release `mail-app.exe` 为 `21,858,816` 字节（**20.85 MiB**）；安装版 14 文件磁盘占用 **81.77 MiB**（`85,745,587` 字节）；免安装版 15 文件解压占用 **81.77 MiB**（`85,747,110` 字节）；`Maru-0.1.0-beta.1-Windows-x64-Setup.exe` 为 `26,069,361` 字节（**24.86 MiB**，`NotSigned`，SHA-256 `f65dc7e7d04ba30adb8a068859a39c0be49007302be3204112ea9bcc04e6afb4`）；`Maru-0.1.0-beta.1-Windows-x64-Portable.zip` 为 `34,800,782` 字节（**33.19 MiB**，SHA-256 `d667316e8b078e10bfcfd6b47e201122f727f1c0a8dba0a74e2b3676c9eee37e`）。`measure-reader.ps1 -Rounds 1`（744 次采样）：切信中位 **153 ms** / P95 **293 ms**（S8.1 基线 154 / 288 ms），双进程工作集合计峰值 **79.17 MiB**（主进程 **36.46 MiB**、私有内存 **18.42 MiB**、辅助进程 **43.89 MiB**；S8.1 基线 78.92 MiB），空闲均值 **32.32 MiB**（S8.1 基线 32.04 MiB）。
+- [x] **R1.12 & R1.13 文档、发布脚本与 Pre-release 准备**：
+  - 已更新 [`README.md`](README.md)、[`docs/guide.md`](docs/guide.md)、[`docs/security.md`](docs/security.md)、[`CHANGELOG.md`](CHANGELOG.md)、[`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt) 与 [`scripts/publish-github-release.ps1`](scripts/publish-github-release.ps1)，准备推送 `main`、创建标签 `v0.1.0-beta.1` 并通过 GitHub Releases 公开发布首个测试版（Pre-release）。
+
+### R1 遗留事项与 R2 建议
+
+- [ ] **Windows Authenticode 发布者数字签名**：当前测试安装包与可执行文件均未进行 Authenticode 签名（`NotSigned`），Windows SmartScreen 可能提示未知发布者；后续正式发布配置证书后须按 `maru-render.exe` 签名 → 编译并固化哈希至 `mail-app.exe` → 签名 `mail-app.exe` → 生成并签名 `Setup.exe` → 生成 `SHA256SUMS.txt` 顺序执行。
+- [ ] **人工 GUI 向导与系统默认应用实操确认**：补齐交互式向导取消/文件占用重试弹窗以及 Windows 11「设置 → 默认应用」与通知横幅的人工视觉验收。
+- [ ] **R2 规划方向**：评估安全自动更新检查与签名校验流程、macOS（`.dmg` / Keychain / Seatbelt）与 Linux（AppImage / `.deb` / Secret Service / seccomp）跨平台打包，以及应用内部专用的数据导出/彻底清除工具。
+
 ## Goal S8.1 · 公共后缀与域名认证准确性加固（2026-12-17）
 
 - [x] **已确认 P0 问题与独立复现结果**：
@@ -23,8 +51,8 @@
 
 ### S8.1 安全边界与后续遗留事项
 
-- [x] **离线认证边界已核对**。Maru 依据账号可信接收边界内的 `Authentication-Results` 和内置公共后缀列表（`psl = "=2.1.280"`）判断域名对齐，不联网查询 DNS 记录或 DKIM 公钥。未知顶级域按 `SuffixKind::Unknown` 处理，不授予绿色徽章。绿色「域名认证通过」仅表示现有证据支持域名对齐，不能保证正文、链接或附件安全。
-- [ ] **每次正式发布前检查公共后缀列表的时效性**。对于已知顶级域下尚未收录的多级公共后缀或 PRIVATE 共享托管规则，解析器可能沿用上级后缀，将独立注册域或不同租户误判为同一组织。发布前检查 `psl` 的锁定版本，必要时更新并复测多级后缀、共享租户、通配符和例外规则。
+- [x] **离线认证边界已核对**。Maru 依据账号可信接收边界内的 `Authentication-Results` 和内置公共后缀列表（`psl = "=2.1.280"`）判断域名对齐，不联网查询 DNS 记录或 DKIM 公钥。未知顶级域将按保守策略（`SuffixKind::Unknown`）处理，不授予绿色徽章；但对于已有顶级域下尚未收录的多级公共后缀或 PRIVATE 共享托管规则，离线数据可能存在滞后，无法保证所有新增共享平台自动被识别为 `Unknown`。绿色「域名认证通过」仅表示现有证据支持域名对齐，不能保证正文、链接或附件安全。
+- [ ] **每次正式版本发布前检查 `psl` 锁定版本及执行相关回归测试**。在正式版本发布前核查 `psl` 依赖锁定版本与 Mozilla PSL 上游变更，必要时更新并执行多级后缀、共享租户、通配符和例外规则回归测试。
 - [ ] **承接 S8 待办项**：Windows Authenticode 正式代码签名证书、macOS/Linux 跨平台实机编译与原生凭据库/沙箱/来源标记验证仍待对应发布与平台阶段完成。
 
 ## Goal S8 · 安全验收缺陷修复与数据可恢复性加固（2026-12-17）

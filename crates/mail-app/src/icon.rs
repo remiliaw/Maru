@@ -7,13 +7,30 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::GetDpiForWindow,
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        Shell::{
+            DefSubclassProc, RemoveWindowSubclass, SetCurrentProcessExplicitAppUserModelID,
+            SetWindowSubclass,
+        },
         WindowsAndMessaging::{
             DestroyIcon, GetPropW, HICON, ICON_BIG, IMAGE_ICON, LoadImageW, RemovePropW,
-            SendMessageW, SetPropW, WM_DPICHANGED, WM_GETICON, WM_NCDESTROY, WM_SETICON,
+            SendMessageW, SetPropW, WM_DPICHANGED, WM_ENDSESSION, WM_GETICON, WM_NCDESTROY,
+            WM_QUERYENDSESSION, WM_SETICON,
         },
     },
 };
+
+pub fn configure_app_user_model_id() {
+    let Some(app_id) = crate::notifications::installed_windows_app_id() else {
+        return;
+    };
+    let mut wide: Vec<u16> = app_id.encode_utf16().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return;
+    }
+    wide.push(0);
+    // Ignore failures so desktop notification identity issues never block startup.
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
+}
 
 use crate::AppWindow;
 
@@ -123,6 +140,15 @@ unsafe extern "system" fn taskbar_subclass(
                 let dpi = (wparam & 0xffff) as u32;
                 let icon = (*icons).at_dpi(dpi);
                 set_big_icon(hwnd, icon);
+            }
+            WM_QUERYENDSESSION => {
+                return 1;
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    let _ = slint::quit_event_loop();
+                }
+                return 0;
             }
             WM_NCDESTROY => {
                 RemovePropW(hwnd, CACHE_PROPERTY);

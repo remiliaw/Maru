@@ -304,6 +304,8 @@ fn main() -> Result<()> {
         instance::Startup::Forwarded => return Ok(()),
         instance::Startup::Primary(instance) => instance,
     };
+    #[cfg(windows)]
+    icon::configure_app_user_model_id();
     let window = AppWindow::new().context("创建主窗口失败")?;
     #[cfg(windows)]
     window.set_use_small_window_icon(true);

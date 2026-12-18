@@ -125,9 +125,30 @@ cargo test -p mail-core --release --locked mailbox_100000 -- --ignored --nocaptu
 
 `working-set.csv` 中 `time` 为毫秒，`frame` 为最近完成的帧号，第 60 × Rounds 帧包含保留最后一封邮件的 3.4 秒观察期，下一帧代表清空阅读区后的观察阶段。`helperId` 为采样时的辅助进程编号，0 表示未检测到。`main`、`helper` 和 `combined` 分别记录测试主进程、辅助进程和二者合计工作集，单位为字节。`privateBytes` 只记录主进程私有内存。采样可能漏掉瞬时峰值，相加也可能重复计算共享页。测试不包含真实邮箱网络延迟和桌面合成器开销。
 
-## Windows 11 打包和协议注册
+## Windows 11 打包、安装与协议注册
 
-使用 Rust MSVC 工具链与带 Windows SDK 的 Visual Studio Build Tools 构建。
+使用 Rust MSVC 工具链、带 Windows SDK 的 Visual Studio Build Tools 与 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（当前用户范围安装即可）进行发布打包。版本号以根目录 `Cargo.toml` 的 `[workspace.package].version` 为单一来源，构建脚本会自动映射到 Windows PE / 安装器数值版本（如 `0.1.0-beta.1` → `0.1.0.2001`）。
+
+### 一键构建 Windows 安装包与免安装版
+
+```powershell
+# 完整执行安全检查、Release 主程序构建（固化 maru-render.exe SHA-256）、白名单 staging、打包与校验和生成
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-release.ps1
+```
+
+产物输出至 `dist/v<version>/`（已加入 `.gitignore`，不提交至源码仓库）：
+- `Maru-<version>-Windows-x64-Setup.exe`（Inno Setup 6 当前用户安装版）
+- `Maru-<version>-Windows-x64-Portable.zip`（免安装便携版）
+- `SHA256SUMS.txt`
+
+### 隔离安装与卸载测试
+
+```powershell
+# 在临时目录与独立测试 HKCU 命名空间执行生命周期验证（绝不触碰真实 %LOCALAPPDATA%\Maru）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-installer.ps1
+```
+
+### 手动编译与协议注册（免安装版参考）
 
 ```powershell
 cargo clippy --workspace --locked
@@ -135,11 +156,11 @@ cargo test --workspace
 cargo build --release --locked
 ```
 
-发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。发布时需核对 SDK 的分发许可，并将 `target/release/mail-app.exe`、`README.md` 和完整的 `ultralight` 子目录一起打包。打包前请运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-release-check.ps1` 完成格式、测试、漏洞扫描与 Ultralight 清单 SHA-256 校验（详见[安全架构指南](security.md)）。解压到本机固定路径后再注册协议。缓存和凭据分别保存在用户数据目录及系统凭据库。
+发布构建使用 Thin LTO、单代码生成单元、尺寸优化和符号剥离。可执行文件包含 Maru 多尺寸图标与产品版本资源。发布时需核对 SDK 的分发许可，并将 `target/release/mail-app.exe`、`README.md`、`THIRD-PARTY-NOTICES.txt` 和完整的 `ultralight` 子目录一起打包。打包前请运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-release-check.ps1` 完成格式、测试、漏洞扫描与 Ultralight 清单 SHA-256 校验（详见[安全架构指南](security.md)）。
+
+Windows 安装版会在安装时自动在 `HKCU` 注册 `mailto` 协议候选项及 `Maru.Mail.Desktop` 通知应用标识（`AppUserModelID`），并在卸载时按归属校验精确清理；免安装版**不会**自动写入注册表。若使用免安装版且需要将其加入当前 Windows 用户的默认应用候选项，可将免安装版解压到固定路径后，从含 `mail-app.exe` 的目录运行以下 PowerShell 代码。
 
 Windows 11 22H2 起，系统可对原生窗口框架绘制 Mica。Slint 软件渲染的内容区使用 Fluent 纯色。旧系统或 DWM 拒绝材质时，应用继续使用 Fluent 纯色。主题菜单的手动浅色或深色可直接指定标题栏颜色。[Microsoft DWM 背景材质文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)
-
-以下 PowerShell 代码从含 `mail-app.exe` 的发布目录运行，将 Maru 加入当前 Windows 用户的默认应用候选项。
 
 ```powershell
 $maruExe = (Resolve-Path -LiteralPath '.\mail-app.exe').Path

@@ -109,7 +109,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-release-che
 
 CI 自动化安全工作流位于 [`.github/workflows/security.yml`](../.github/workflows/security.yml)。
 
-## 6. 剩余安全边界与长期维护
+## 6. Windows 安装、卸载与分发完整性策略（Goal R1）
+
+- **白名单打包与零敏感数据**：[`scripts/build-windows-release.ps1`](../scripts/build-windows-release.ps1) 在独立 staging 目录仅复制白名单运行产物（`mail-app.exe`、`maru.ico`、`README.md`、`THIRD-PARTY-NOTICES.txt` 与经过 `manifest.json` 校验的 `ultralight/` 10 个核心/许可文件），打包前拒绝任何符号链接或目录联接，并禁止打包 `.env`、`*.sqlite*`、调试符号（`.pdb`）或凭据数据。
+- **安装目录与数据目录隔离**：安装脚本 [`installer/windows/maru.iss`](../installer/windows/maru.iss) 默认安装到 `%LOCALAPPDATA%\Programs\Maru`（当前用户权限，无需提权），主动拒绝与 `%LOCALAPPDATA%\Maru`、`MARU_DATA_DIR` 或系统目录重叠的路径。
+- **用户数据保护与优雅退出**：升级与普通卸载均不读取、导出、重新加密或删除用户数据库及系统凭据；通过 Windows Restart Manager 仅向当前实例发送 `WM_QUERYENDSESSION`/`WM_ENDSESSION` 优雅退出信号，绝不默认强杀正在投递或写草稿的进程；卸载时按可执行路径所有权核对后才移除 `HKCU` 的 `mailto` 与 `AppUserModelId` 注册，防止误删免安装版配置或用户自建文件。
+- **发布数字签名状态与顺序**：当前测试版（`v0.1.0-beta.1`）尚未配置正式 Windows Authenticode 发布者签名证书，因此 SmartScreen 可能显示未知发布者警告。未来启用正式签名时须严格保持：1) 签名 `maru-render.exe` → 2) 编译并固化其 SHA-256 至 `mail-app.exe` → 3) 签名 `mail-app.exe` → 4) 生成并签名安装程序 → 5) 对最终产物生成 `SHA256SUMS.txt`。
+
+## 7. 剩余安全边界与长期维护
 
 - **Windows 发布签名与运行期边界**：`mail-app.exe` 已在 Release 编译期固化 `maru-render.exe` 哈希，但当前构建环境缺少正式发布者 Authenticode 代码签名证书（`Authenticode=NotSigned`），完整分发链路仍需依赖签名证书与安装目录最小权限控制；若同权限恶意进程在校验与进程启动瞬时之间竞争替换二进制，仍属于同权限 TOCTOU 边界。
 - **macOS / Linux 内核沙箱与来源标记**：当前仅在 Windows 11 x64 完成 AppContainer + Job Object + NTFS MOTW + DACL + 工作集压测；非 Windows 平台仍待后续补充 Seatbelt / seccomp 与 `com.apple.quarantine` / `user.xdg.origin.url` 实机验证。

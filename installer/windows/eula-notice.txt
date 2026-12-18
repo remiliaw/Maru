@@ -1,0 +1,15 @@
+﻿安装前重要说明
+==============
+
+1. 安装路径与用户数据分离
+   - 默认安装目录：%LOCALAPPDATA%\Programs\Maru（仅当前用户，无需管理员权限）。
+   - 用户邮箱数据、加密缓存、草稿与设置保存在 %LOCALAPPDATA%\Maru（或自定义 MARU_DATA_DIR），密码与数据库密钥由 Windows 凭据管理器安全托管。
+   - 覆盖升级或普通卸载均不会删除您的邮箱账号、本地邮件、草稿、凭据或个人设置。
+
+2. 测试版数字签名提示
+   - 当前 v0.1.0-beta.1 为公开测试版，尚未包含正式 Windows 发布者 Authenticode 数字签名。
+   - Windows SmartScreen 可能会弹出「Windows 已保护你的电脑」提示；请务必核对官方 GitHub Releases 页面发布的 SHA-256 校验和一致后再继续运行。
+
+3. 第三方组件与许可
+   - 本软件包含 Slint（Royalty-free 2.0 / GPL-3.0）及 Ultralight SDK（2.0.0-beta.3）。
+   - 安装目录中的 THIRD-PARTY-NOTICES.txt 与 ultralight\license\（含 EULA.txt、LICENSE.txt、NOTICES.md）列出了完整许可声明。继续安装即表示您知悉并接受所附组件许可条款。

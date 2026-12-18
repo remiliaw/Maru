@@ -164,17 +164,62 @@ fn pin_windows_ultralight_helper() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(windows)]
+fn windows_numeric_version() -> (u64, bool) {
+    let major: u64 = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap_or(0);
+    let minor: u64 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap_or(0);
+    let patch: u64 = env!("CARGO_PKG_VERSION_PATCH").parse().unwrap_or(0);
+    let pre = option_env!("CARGO_PKG_VERSION_PRE").unwrap_or("").trim();
+    if pre.is_empty() {
+        return (
+            ((major & 0xffff) << 48) | ((minor & 0xffff) << 32) | ((patch & 0xffff) << 16) | 5000,
+            false,
+        );
+    }
+    let lower = pre.to_ascii_lowercase();
+    let (base, rest) = if let Some(rest) = lower.strip_prefix("alpha") {
+        (1000u64, rest)
+    } else if let Some(rest) = lower.strip_prefix("beta") {
+        (2000u64, rest)
+    } else if let Some(rest) = lower.strip_prefix("rc") {
+        (3000u64, rest)
+    } else {
+        (500u64, "")
+    };
+    let num = rest
+        .trim_start_matches('.')
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(999);
+    let build = if base == 500 { 500 } else { base + num };
+    (
+        ((major & 0xffff) << 48) | ((minor & 0xffff) << 32) | ((patch & 0xffff) << 16) | build,
+        true,
+    )
+}
+
+#[cfg(windows)]
 fn windows_resource() -> Result<(), Box<dyn std::error::Error>> {
     const ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../design/logo/maru.ico");
     println!("cargo:rerun-if-changed={ICON_PATH}");
+    let (packed_version, is_prerelease) = windows_numeric_version();
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon(ICON_PATH)
-        .set("ProductName", "Maru")
-        .set("FileDescription", "Maru Desktop Mail")
+        .set_version_info(winresource::VersionInfo::FILEVERSION, packed_version)
+        .set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed_version)
+        .set("ProductName", "Maru 邮箱")
+        .set("FileDescription", "Maru 邮箱")
         .set("OriginalFilename", "mail-app.exe")
         .set("FileVersion", env!("CARGO_PKG_VERSION"))
         .set("ProductVersion", env!("CARGO_PKG_VERSION"));
+    if is_prerelease {
+        resource.set_version_info(
+            winresource::VersionInfo::FILEFLAGS,
+            winresource::VersionInfo::VS_FF_PRERELEASE,
+        );
+    }
     resource.compile()?;
     Ok(())
 }

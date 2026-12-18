@@ -9,12 +9,31 @@ Maru 是一款轻量的桌面邮件客户端，支持同时管理多个邮箱。
 
 在「全部收件箱」里，你可以同时查看 QQ 邮箱、Gmail 等多个账号的来信。也可以在左侧选择某个账号，单独查看它的收件箱。
 
-## 开始使用
+## 下载（Windows 11 x64 · 公开测试版 `v0.1.0-beta.1`）
 
-Maru 目前主要在 **Windows 11 x64** 上开发和测试。macOS 和 Linux 版本尚未经过完整测试。
+- **[下载 Windows 安装版](https://github.com/remiliaw/Maru/releases/download/v0.1.0-beta.1/Maru-0.1.0-beta.1-Windows-x64-Setup.exe)**（`Maru-0.1.0-beta.1-Windows-x64-Setup.exe`，推荐）
+- **[下载 Windows 免安装版](https://github.com/remiliaw/Maru/releases/download/v0.1.0-beta.1/Maru-0.1.0-beta.1-Windows-x64-Portable.zip)**（`Maru-0.1.0-beta.1-Windows-x64-Portable.zip`）
+- **[SHA-256 校验文件](https://github.com/remiliaw/Maru/releases/download/v0.1.0-beta.1/SHA256SUMS.txt)** · **[查看当前测试版发布页](https://github.com/remiliaw/Maru/releases/tag/v0.1.0-beta.1)** · **[查看全部发布版本](https://github.com/remiliaw/Maru/releases)**
 
-- **Windows 程序包**　解压后运行 `mail-app.exe`。请保留同一目录下的 `ultralight` 文件夹，否则邮件只能以纯文本显示。
-- **从源码运行**　请参阅[构建指南](docs/guide.md)。
+> **测试版与未签名提示**：`v0.1.0-beta.1` 为首个公开测试版（Pre-release），目前主要在 **Windows 11 x64** 验证（macOS / Linux 暂未提供正式安装包）。当前测试安装包尚未包含 Windows 发布者数字签名，首次运行时 Windows SmartScreen 可能提示“未知发布者”；请先核对官方发布页的 `SHA256SUMS.txt` 一致后再决定运行，切勿为此关闭系统安全防护。
+
+## 安装、卸载与数据位置
+
+- **安装版**：默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\Maru`，无需管理员权限；支持简体中文/英文界面、覆盖升级与标准卸载，并在当前用户范围注册 `mailto` 链接候选项（可在 Windows「设置 → 应用 → 默认应用」中手动选择 Maru，不会强制覆盖您现有的默认邮箱客户端）。
+- **免安装版**：解压整个压缩包后直接运行 `mail-app.exe`（请保持同目录 `ultralight\` 文件夹完整），不写入系统注册表或快捷方式。注意：免安装版仍将本地数据与加密密钥分别保存在当前 Windows 用户的 `%LOCALAPPDATA%\Maru` 与「Windows 凭据管理器」中，**不能**仅靠复制程序目录在其他电脑上解密原有邮件或迁移凭据。
+- **用户数据目录与普通卸载保护**：邮箱账号、加密后的本地数据库（`mail.sqlite`）、草稿、发件箱队列与设置默认保存在 `%LOCALAPPDATA%\Maru`（可通过 `MARU_DATA_DIR` 环境变量自定义），密码、授权码、OAuth2 令牌与数据库主密钥保存在 Windows 凭据管理器中。**普通卸载只会移除应用程序本身，完整保留上述全部账号、邮件、草稿和设置**，重新安装后可继续使用。
+- **文件校验方法（PowerShell）**：
+  ```powershell
+  Get-FileHash .\Maru-0.1.0-beta.1-Windows-x64-Setup.exe -Algorithm SHA256
+  ```
+- **从源码运行**：请参阅[构建指南](docs/guide.md)。
+
+## 当前 Beta 版本已知限制
+
+- 当前主要验证 Windows 11 x64；macOS 与 Linux 暂未发布官方二进制包。
+- 本地加密备份恢复依赖同一台电脑、同一 Windows 用户及未清除的 Windows 凭据管理器密钥。
+- Gmail 等服务商使用 Google OAuth2 时，需按[配置指南](docs/guide.md#google-邮箱-oauth2-登录)自行在 Google Cloud Console 配置桌面应用 Client ID / Secret（或改用应用专用密码）。
+- 不同邮箱服务商的 IMAP/SMTP 兼容性仍在持续测试中，遇到问题欢迎前往 [Issues](https://github.com/remiliaw/Maru/issues) 反馈。
 
 ## 添加邮箱
 
@@ -61,6 +80,12 @@ Maru 目前主要在 **Windows 11 x64** 上开发和测试。macOS 和 Linux 版
 
 ---
 
-Maru 使用 Rust 和 Slint 开发，邮件排版由 Ultralight 负责。
+Maru 使用 Rust 和 Slint 开发，邮件排版由 Ultralight 负责。许可与归属详情见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) 与 [更新日志](CHANGELOG.md)。
+
+<p>
+  <a href="https://slint.dev">
+    <img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" width="120" alt="Made with Slint">
+  </a>
+</p>
 
 [构建与配置](docs/guide.md) · [安全架构](docs/security.md) · [开发计划](PLAN.md) · [反馈问题](https://github.com/remiliaw/Maru/issues)

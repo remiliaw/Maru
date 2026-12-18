@@ -29,6 +29,87 @@ pub async fn show(new: NewUnread) {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) const INSTALLED_WINDOWS_APP_ID: &str = "Maru.Mail.Desktop";
+#[cfg(target_os = "windows")]
+const FALLBACK_WINDOWS_APP_ID: &str =
+    r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe";
+
+#[cfg(target_os = "windows")]
+pub(crate) fn installed_windows_app_id() -> Option<String> {
+    if let Ok(explicit) = std::env::var("MARU_WINDOWS_APP_ID") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let current = std::env::current_exe().ok()?;
+    let registered = read_hkcu_string(
+        r"Software\Classes\AppUserModelId\Maru.Mail.Desktop",
+        "MaruExecutable",
+    )?;
+    paths_refer_to_same_exe(&registered, &current).then(|| INSTALLED_WINDOWS_APP_ID.to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+    };
+    let mut subkey_w: Vec<u16> = subkey.encode_utf16().collect();
+    subkey_w.push(0);
+    let mut value_w: Vec<u16> = value_name.encode_utf16().collect();
+    value_w.push(0);
+    let mut bytes = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS || !(2..=65536).contains(&bytes) {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            value_w.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn paths_refer_to_same_exe(registered: &str, current: &std::path::Path) -> bool {
+    let normalize = |raw: &str| -> String {
+        let trimmed = raw.trim().trim_matches('"').trim();
+        let no_verbatim = trimmed
+            .strip_prefix(r"\\?\")
+            .or_else(|| trimmed.strip_prefix(r"//?/"))
+            .unwrap_or(trimmed);
+        no_verbatim.replace('/', "\\").to_ascii_lowercase()
+    };
+    let left = normalize(registered);
+    let right = normalize(&current.to_string_lossy());
+    !left.is_empty() && left == right
+}
+
+#[cfg(target_os = "windows")]
 fn platform_show(title: &str, body: &str) -> bool {
     use windows::{
         Data::Xml::Dom::XmlDocument,
@@ -47,14 +128,18 @@ fn platform_show(title: &str, body: &str) -> bool {
             "<toast><visual><binding template='ToastGeneric'><text>{title}</text><text>{body}</text></binding></visual></toast>"
         );
         document.LoadXml(&HSTRING::from(xml))?;
-        let toast = ToastNotification::CreateToastNotification(&document)?;
-        toast.SetTag(&HSTRING::from("MaruMail"))?;
-        // A built-in desktop AUMID works for the portable EXE; an installed
-        // distribution can provide its registered AUMID.
-        let app_id = std::env::var("MARU_WINDOWS_APP_ID").unwrap_or_else(|_| {
-            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe".into()
-        });
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?.Show(&toast)
+        let show_with_id = |app_id: &str| -> windows::core::Result<()> {
+            let toast = ToastNotification::CreateToastNotification(&document)?;
+            toast.SetTag(&HSTRING::from("MaruMail"))?;
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))?
+                .Show(&toast)
+        };
+        if let Some(installed_id) = installed_windows_app_id()
+            && show_with_id(&installed_id).is_ok()
+        {
+            return Ok(());
+        }
+        show_with_id(FALLBACK_WINDOWS_APP_ID)
     })();
     unsafe { RoUninitialize() };
     sent.is_ok()
@@ -114,4 +199,26 @@ fn one_line(text: &str, limit: usize) -> String {
             other => other,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paths_refer_to_same_exe;
+    use std::path::Path;
+
+    #[test]
+    fn matches_installed_exe_paths_with_quotes_case_and_unicode() {
+        assert!(paths_refer_to_same_exe(
+            r#""C:\Users\张三\AppData\Local\Programs\Maru\mail-app.exe""#,
+            Path::new(r"\\?\c:\Users\张三\AppData\Local\Programs\Maru\MAIL-APP.EXE"),
+        ));
+        assert!(!paths_refer_to_same_exe(
+            r"C:\Users\张三\AppData\Local\Programs\Maru\mail-app.exe",
+            Path::new(r"D:\Portable\Maru\mail-app.exe"),
+        ));
+        assert!(!paths_refer_to_same_exe(
+            "",
+            Path::new(r"C:\Users\张三\AppData\Local\Programs\Maru\mail-app.exe"),
+        ));
+    }
 }

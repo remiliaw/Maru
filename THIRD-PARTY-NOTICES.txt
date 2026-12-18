@@ -1,0 +1,60 @@
+Maru 邮箱 — 第三方组件与开源许可声明（Third-Party Notices）
+================================================================
+
+本软件随附以下第三方组件与运行库。使用、复制或分发本软件时，需遵守各组件对应的许可条款。
+
+1. Slint (1.19.1)
+-----------------
+- 用途：跨平台桌面用户界面框架
+- 官网：https://slint.dev
+- 许可：Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0
+  （亦可根据项目分发方式选用 GPL-3.0-only 或 Slint 商业许可）
+- 声明：本应用桌面分发包含 Slint 运行时组件，完整版权、免责与归属条款见
+  https://github.com/slint-ui/slint/tree/master/LICENSES。
+
+2. Ultralight SDK (2.0.0-beta.3, Windows x64)
+---------------------------------------------
+- 用途：独立低权限沙箱辅助进程 `maru-render.exe` 的离线 HTML 邮件排版引擎
+- 官网：https://ultralig.ht
+- 版权与商标声明（Ultralight Free License Agreement V2 第 4.4 条要求）：
+  Ultralight (c) 2026 Ultralight, Inc. All rights reserved.
+  Ultralight is a trademark of Ultralight, Inc.
+  Please see the accompanying NOTICES.md for full text.
+- 随附许可文档（位于安装目录 `ultralight/license/`）：
+  - `ultralight/license/EULA.txt`：最终用户许可协议（Exhibit A）
+  - `ultralight/license/LICENSE.txt`：Ultralight Free License Agreement - V2
+  - `ultralight/license/NOTICES.md`：WebKit（LGPL 2.1 / BSD）、ICU、libjpeg-turbo、
+    libpng、FreeType、HarfBuzz、Brotli、zlib、LibreSSL、libxml2 等开源声明全文
+- 许可条件摘要：
+  - `maru-render.exe` 动态链接 Ultralight SDK 二进制文件，不静态链接。
+  - Ultralight Free License 适用于非政府机构、且过去 12 个月营业额与累计融资
+    均低于 US$200,000 的个人或实体分发；若超过该限额需另行向 Ultralight Inc. 取得商业授权。
+  - `WebCore.dll` 中的 WebKit 修改部分遵循 GNU LGPL 2.1，对应源码位于
+    https://github.com/ultralight-ux/WebCore。
+
+3. 离线公共后缀列表（Mozilla Public Suffix List via `psl` 2.1.280）
+--------------------------------------------------------------------
+- 用途：发件域名对齐与共享托管后缀隔离（离线静态查找表）
+- 数据来源：https://publicsuffix.org/list/public_suffix_list.dat
+- 许可：MPL-2.0（`psl` / `psl-types` crate 为 MIT / Apache-2.0）
+
+4. SQLite（via `rusqlite` 0.43.0 bundled）
+-----------------------------------------
+- 用途：本地缓存索引与 AES-256-GCM 加密数据存储引擎
+- 许可：Public Domain（公共领域）
+
+5. 核心 Rust 依赖库
+-------------------
+Maru 仅使用经 `cargo-deny` 与 `cargo-audit` 审计锁定的 crates.io 依赖，主要包括：
+- `mail-parser`, `html5ever`, `markup5ever_rcdom`, `ammonia`, `cssparser`,
+  `image`, `resvg`, `async-imap`, `lettre`, `ureq`, `keyring`, `tokio`,
+  `serde`, `serde_json`, `sha2`, `zeroize`, `getrandom`, `thiserror`, `anyhow`,
+  `windows-sys`, `windows`, `rfd`, `open`, `percent-encoding`, `url`, `chrono`
+- 许可：MIT / Apache-2.0 / BSD-2-Clause / BSD-3-Clause / ISC / Zlib / MPL-2.0 /
+  Unicode-3.0 / 0BSD / CC0-1.0（完整清单受仓库根目录 `deny.toml` 与 `Cargo.lock` 约束）。
+
+6. Windows 安装程序构建工具（Inno Setup 6）
+-------------------------------------------
+- 用途：构建 Windows 当前用户安装向导（`Setup.exe`）
+- 官网：https://jrsoftware.org/isinfo.php
+- 许可：Inno Setup License（允许免费用于开源与商业软件安装包分发）。
