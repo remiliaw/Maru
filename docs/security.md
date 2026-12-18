@@ -107,7 +107,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/security-release-che
 8. `cargo audit`（RustSec 漏洞库扫描）
 9. `cargo deny --locked check`（`deny.toml` 漏洞、yanked、许可证、禁用 crate 与来源校验）
 
-CI 自动化安全工作流位于 [`.github/workflows/security.yml`](../.github/workflows/security.yml)。
+CI 自动化安全工作流位于 [`.github/workflows/security.yml`](../.github/workflows/security.yml)，遵循最小权限原则（`permissions: contents: read`），在 `windows-latest` 与 `ubuntu-latest` 双平台执行格式化、协议独立编译、严格 Clippy（`-D warnings`）、工作区测试及 Ultralight 清单校验，并使用带缓存的锁定版本 `cargo-audit` 与 `cargo-deny` CLI 执行依赖漏洞与策略审计。
 
 ## 6. Windows 安装、卸载与分发完整性策略（Goal R1）
 

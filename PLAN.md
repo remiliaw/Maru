@@ -1,5 +1,29 @@
 # Maru 邮箱开发计划
 
+## Goal S8.2 · GitHub Actions CI 修复与跨平台构建验证（2026-12-18）
+
+> **阶段定位**：本阶段为 `v0.1.0-beta.1`（Goal R1）公开发布之后的专项 CI 与跨平台编译修复工作，完整保留 R1 已完成的安装程序、便携版 ZIP、发布脚本、版本号、Git Tag 与 GitHub Pre-release，不重新执行 R1 发布流程。
+
+- [x] **S8.2-A 修复 Linux 编译兼容性与条件编译卫生（P0）**：
+  - **历史报错与根因**：此前 Ubuntu CI（[Run #49957798015](https://github.com/remiliaw/Maru/actions/runs/49957798015)、[Run #50015581704](https://github.com/remiliaw/Maru/actions/runs/50015581704)、[Run #50200237779](https://github.com/remiliaw/Maru/actions/runs/50200237779)）在 `Run strict Clippy` 阶段于 `ab_glyph-0.2.32/src/ttfp.rs:160,177` 触发 `error[E0616]: field face of struct PreParsedSubtables is private`。根因是 S7 为清理已撤回包将 `owned_ttf_parser` 从被 yank 的 `0.25.1` 升级至 `0.25.3`，后者将 `PreParsedSubtables.face` 改为私有并改用 `.face()` 方法；而仅在 Linux 目标经由 `sctk-adwaita 0.10.1 -> winit 0.30.13 -> i-slint-backend-winit 1.19.1` 引入的 `ab_glyph 0.2.32` 仍直接访问 `.face` 字段（Windows 目标不依赖 `sctk-adwaita`，故本地与 Windows Runner 未受影响）。
+  - **最终修复**：在 `Cargo.lock` 仅执行最小补丁级更新 `ab_glyph 0.2.32 -> 0.2.33`（`Apache-2.0`，未撤回，上游正式适配 `owned_ttf_parser ^0.25.3`，零其他传递依赖变更、零大版本升级、未修改 `deny.toml` 或 `-D warnings`）。
+  - **Linux 额外 `cfg` 清理**：同步清理非 Windows 目标下触发或潜在触发严格 `-D warnings` 的 `dead_code`/`unused_imports`/`unused_variables` 问题——[`sandbox.rs`](crates/mail-app/src/backend/css_layout/ultralight/sandbox.rs) 将 `mod integrity` 及测试导入收紧为 `#[cfg(windows)]`/`#[cfg(all(test, windows))]` 并条件化 `PipeHandle` 内部字段；[`integrity.rs`](crates/mail-app/src/backend/css_layout/ultralight/sandbox/integrity.rs) 移除不可达非 Windows stub；[`ultralight.rs`](crates/mail-app/src/backend/css_layout/ultralight.rs) 为仅 Windows 测试使用的 `make_v2_request` 补充 `#[cfg(windows)]`；[`tests_s8.rs`](crates/mail-core/src/storage/tests_s8.rs) 为仅 Windows 打印使用的 `t0`/`elapsed_ms` 补充 `#[cfg(windows)]`。
+- [x] **S8.2-B & S8.2-C 修复 GitHub Actions 审计权限与 `cargo-deny` 工作流（P0）**：
+  - **审计权限失败根因**：原 `supply-chain-audit` 使用 `rustsec/audit-check@v2`，其在 `cargo audit` 扫描完成后尝试调用 GitHub Checks API 创建 Check Run，受限于默认只读 `GITHUB_TOKEN` 权限而报错 `Resource not accessible by integration`。
+  - **最小权限策略与 `cargo-deny` 修复**：在 [`.github/workflows/security.yml`](.github/workflows/security.yml) 顶层显式声明最小权限 `permissions: contents: read`（不启用 `write-all`、`checks: write` 或 `pull_request_target`，Fork PR 同样适用）；同时修正原 `EmbarkStudios/cargo-deny-action@v2` 中 `arguments: --locked check` 与 Action 默认 `command: check` 叠加重复传参的隐患，改为带缓存安装锁定版本 CLI（`cargo-audit 0.23.0` 与 `cargo-deny 0.22.3`，`cargo install --locked`）并直接执行 `cargo audit` 与 `cargo deny --locked check`。此外为 `cargo clippy` 补全 `--locked` 并按 `${{ runner.os }}-${{ runner.arch }}-cargo-v2-...` 隔离缓存键，保留原有 Ubuntu 系统依赖包列表（`pkg-config`、`libssl-dev`、`libdbus-1-dev`、`libxkbcommon-dev`、`libwayland-dev`、`libgl1-mesa-dev`、`libfontconfig1-dev`）。
+- [x] **S8.2-D 本地与远程全链路验收结果**：
+  - **Windows 本地回归**：`cargo check -p mail-core --locked`、`cargo check -p mail-app --locked`、`cargo check -p mail-core --no-default-features --features mail-protocols --locked`、`cargo fmt --all -- --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --workspace --locked`（`mail-app` **23 通过 / 3 忽略**、`mail-core` **155 通过 / 7 忽略**、`real_mail` **1 忽略**，全工作区 **178 通过 / 0 失败 / 11 忽略**）、`cargo audit`（0 漏洞 / 10 条未维护信息性警告）、`cargo deny --locked check`（`advisories ok, bans ok, licenses ok, sources ok`）及 `scripts/security-release-check.ps1` **9/9 PASS**（Release `mail-app.exe` 20.85 MiB，PE `Subsystem=2`，固化 `maru-render.exe` SHA-256 `187a11e87e65...`）。
+  - **远程 GitHub Actions（[Run #50206862485](https://github.com/remiliaw/Maru/actions/runs/50206862485)）3/3 通过**：
+    - `Workspace Security Checks (windows-latest)`：`success`（178 通过 / 0 失败 / 11 忽略，格式/协议独立编译/严格 Clippy/Ultralight 清单校验全部通过）。
+    - `Workspace Security Checks (ubuntu-latest)`：`success`（170 通过 / 0 失败 / 10 忽略，格式/协议独立编译/严格 Clippy `-D warnings`/Ultralight 清单校验全部通过）。
+    - `Dependency Audit & Policy Check`：`success`（`cargo-audit 0.23.0` 0 漏洞 / 10 条 `unmaintained` 信息性警告；`cargo-deny 0.22.3` `advisories ok, bans ok, licenses ok, sources ok`，无新增依赖风险或许可证违规）。
+  - **对 R1 Windows 安装与发布流程的影响**：`ab_glyph` 仅位于 Linux 依赖子树，未改变 Windows 依赖解析与二进制行为；已发布的 `v0.1.0-beta.1` Tag、GitHub Pre-release 及资产（`Setup.exe`、`Portable.zip`、`SHA256SUMS.txt`）均保持原样未做替换，后续版本打包将继续沿用既有 Release 检查与构建脚本。
+
+### S8.2 平台边界与后续记录
+
+- [ ] **Linux / macOS 实机运行与内核沙箱验证仍待完成**：Ubuntu CI 现已覆盖格式化、独立协议构建、严格 Clippy 与无头单元测试；但 Linux 与 macOS 实机的图形界面渲染、系统托盘/桌面通知、Keyring 原生凭据库解锁、内核级渲染沙箱（seccomp / Seatbelt）及附件来源标记仍待对应桌面平台阶段实机验收。
+- [ ] **承接 R1 既有待办**：Windows Authenticode 发布者代码签名证书与安装向导 GUI/系统默认应用人工视觉实操验证仍按 R1 遗留项保留。
+
 ## Goal R1 · Windows 安装、卸载、用户数据保护与首个 GitHub Release（2026-12-18）
 
 - [x] **R1.1 & R1.2 安装工具选型与 Windows 安装体验（`installer/windows/maru.iss`）**：
@@ -51,7 +75,7 @@
 
 ### S8.1 安全边界与后续遗留事项
 
-- [x] **离线认证边界已核对**。Maru 依据账号可信接收边界内的 `Authentication-Results` 和内置公共后缀列表（`psl = "=2.1.280"`）判断域名对齐，不联网查询 DNS 记录或 DKIM 公钥。未知顶级域将按保守策略（`SuffixKind::Unknown`）处理，不授予绿色徽章；但对于已有顶级域下尚未收录的多级公共后缀或 PRIVATE 共享托管规则，离线数据可能存在滞后，无法保证所有新增共享平台自动被识别为 `Unknown`。绿色「域名认证通过」仅表示现有证据支持域名对齐，不能保证正文、链接或附件安全。
+- [x] **离线认证边界已核对**。Maru 依据账号可信接收边界内的 `Authentication-Results` 和内置公共后缀列表（`psl = "=2.1.280"`）判断域名对齐，不联网查询 DNS 记录或 DKIM 公钥。未知顶级域采用保守策略。对于已有顶级域下尚未被离线 PSL 收录的新增多级公共后缀或 PRIVATE 托管规则，组织域识别可能存在滞后，因此需要在发布前检查静态 PSL 数据更新。绿色「域名认证通过」仅表示现有证据支持域名对齐，不能保证正文、链接或附件安全。
 - [ ] **每次正式版本发布前检查 `psl` 锁定版本及执行相关回归测试**。在正式版本发布前核查 `psl` 依赖锁定版本与 Mozilla PSL 上游变更，必要时更新并执行多级后缀、共享租户、通配符和例外规则回归测试。
 - [ ] **承接 S8 待办项**：Windows Authenticode 正式代码签名证书、macOS/Linux 跨平台实机编译与原生凭据库/沙箱/来源标记验证仍待对应发布与平台阶段完成。
 
